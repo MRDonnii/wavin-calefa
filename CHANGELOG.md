@@ -2,6 +2,21 @@
 
 All notable changes to Wavin Calefa are documented in this file.
 
+## [0.9.0] - 2026-12-12
+
+### Added
+
+- Optional learning of the brake strength (*Return gain*), off by default. It
+  tries one step at a time and keeps only what is clearly better without
+  giving too little cooling. See the README.
+- More adjustments for the automatic return limit: tempo, largest step, and
+  largest correction from the meter.
+
+### Changed
+
+- The lowest and highest return limit are now number entities instead of
+  options. Values set in 0.8 are kept.
+
 ## [0.8.1] - 2026-12-12
 
 ### Added

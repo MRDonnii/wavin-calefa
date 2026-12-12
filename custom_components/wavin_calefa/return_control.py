@@ -28,13 +28,10 @@ from typing import Any
 # kWh per m3 per degree for water at district heating return temperature.
 WATER_KWH_PER_M3_K = 1.15
 
-# Slow on purpose: replayed on recorded winter data, a half hour filter moved
-# the limit back and forth ten times a day, two hours about twice.
-SUPPLY_TAU = 2 * 3600
 OFFSET_TAU = 6 * 3600
 OFFSET_DEFAULT = 1.4
 OFFSET_RANGE = (0.0, 4.0)
-CORRECTION_RANGE = (-3.0, 3.0)
+CORRECTION_RANGE = (-5.0, 5.0)  # widest the user can allow
 CORRECTION_GAIN = 0.03  # degrees per hour, per degree of cooling error
 CORRECTION_MAX_RATE = 0.1  # degrees per hour
 CORRECTION_FADE_TAU = 24 * 3600
@@ -50,8 +47,12 @@ BRAKING_MARGIN = 1.0
 BRAKING_MEMORY = 60 * 60
 
 STEP = 1.0
-RAISE_INTERVAL = 60 * 60
-LOWER_INTERVAL = 30 * 60
+# How eagerly it follows: supply filter, and seconds between raising/lowering.
+TEMPOS = {
+    "slow": (4 * 3600, 2 * 3600, 3600),
+    "normal": (2 * 3600, 3600, 30 * 60),
+    "fast": (3600, 30 * 60, 15 * 60),
+}
 
 METER_INTERVAL = 15 * 60
 METER_WINDOW = 24 * 3600
@@ -87,6 +88,8 @@ class ReturnLimitCalculator:
     year: dict[str, float] | None = None
     last_at: float | None = None
     odd_since: float | None = None
+    tempo: str = "normal"
+    max_correction: float = 3.0
     holding: bool = False
     # One row per hour: [hour number, seconds heating, seconds held back]
     hours: list[list[float]] = field(default_factory=list)
@@ -241,7 +244,7 @@ class ReturnLimitCalculator:
                         1
                         - math.exp(
                             # A plain average until enough has been measured.
-                            -elapsed / min(SUPPLY_TAU, max(self.supply_time, 60))
+                            -elapsed / min(TEMPOS[self.tempo][0], max(self.supply_time, 60))
                         )
                     )
                     self.supply_time += elapsed
@@ -265,7 +268,9 @@ class ReturnLimitCalculator:
             # Winding up when nothing depends on it would have to be undone.
             if rate < 0 or self.correction < 0 or self.braking(now):
                 self.correction = _clamp(
-                    self.correction + rate * elapsed / 3600, *CORRECTION_RANGE
+                    self.correction + rate * elapsed / 3600,
+                    -self.max_correction,
+                    self.max_correction,
                 )
 
     def held_back_share(self) -> float | None:
@@ -298,23 +303,24 @@ class ReturnLimitCalculator:
         )
 
     def next_limit(
-        self, now: float, limit: float, target: float, low: float, high: float
+        self, now: float, limit: float, target: float, low: float, high: float, step: float = STEP
     ) -> float | None:
         """Return a new limit, or None when it should be left alone.
 
-        One degree at a time, quicker down than up, and up only when the
+        At most `step` degrees at a time, whole degrees, quicker down than up, and up only when the
         limiter actually holds heat back.
         """
         ideal = self.ideal(target, low, high)
         if ideal is None or not self.ready(now):
             return None
+        _, raise_interval, lower_interval = TEMPOS[self.tempo]
         since = math.inf if self.changed_at is None else now - self.changed_at
         if since < 0:
             since = math.inf
-        if ideal <= limit - STEP and since >= LOWER_INTERVAL:
-            return max(low, limit - STEP)
-        if ideal >= limit + STEP and since >= RAISE_INTERVAL and self.braking(now):
-            return min(high, limit + STEP)
+        if ideal <= limit - STEP and since >= lower_interval:
+            return max(low, limit - min(step, math.floor(limit - ideal)))
+        if ideal >= limit + STEP and since >= raise_interval and self.braking(now):
+            return min(high, limit + min(step, math.floor(ideal - limit)))
         return None
 
 

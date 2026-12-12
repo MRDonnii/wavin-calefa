@@ -1,6 +1,6 @@
 """Non-secret live diagnostics for heat demand and communication."""
 
-from .const import AUTO_RETURN_DATA, AUTO_STANDBY_DATA, DEMAND_DATA, DOMAIN
+from .const import AUTO_RETURN_DATA, AUTO_STANDBY_DATA, BRAKE_LEARNING_DATA, DEMAND_DATA, DOMAIN
 
 
 async def async_get_config_entry_diagnostics(hass, entry):
@@ -8,6 +8,7 @@ async def async_get_config_entry_diagnostics(hass, entry):
     demand = hass.data.get(DEMAND_DATA, {}).get(entry.entry_id)
     standby = hass.data.get(AUTO_STANDBY_DATA, {}).get(entry.entry_id)
     auto_return = hass.data.get(AUTO_RETURN_DATA, {}).get(entry.entry_id)
+    learning = hass.data.get(BRAKE_LEARNING_DATA, {}).get(entry.entry_id)
     return {
         "data": coordinator.data,
         "last_update_success": coordinator.last_update_success,
@@ -28,5 +29,11 @@ async def async_get_config_entry_diagnostics(hass, entry):
             "enabled": auto_return.enabled,
             "status": auto_return.status,
             **auto_return.attributes(False),
+        },
+        "brake_learning": None if learning is None else {
+            "enabled": learning.enabled,
+            "status": learning.status,
+            **learning.attributes(False),
+            "learner": learning.learner.as_dict(),
         },
     }

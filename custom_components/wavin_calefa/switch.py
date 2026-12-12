@@ -11,10 +11,16 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .auto_return import WavinCalefaAutoReturnManager
 from .auto_standby import WavinCalefaAutoStandbyManager
-from .const import AUTO_RETURN_DATA, AUTO_STANDBY_DATA, DOMAIN, REGISTER_STANDBY
+from .const import (
+    AUTO_RETURN_DATA,
+    AUTO_STANDBY_DATA,
+    BRAKE_LEARNING_DATA,
+    DOMAIN,
+    REGISTER_STANDBY,
+)
 from .coordinator import WavinCalefaCoordinator
+from .owned_register import OwnedRegisterManager
 from .entity_helpers import (
     GROUP_DHW,
     GROUP_HEATING,
@@ -57,8 +63,21 @@ async def async_setup_entry(
         WavinCalefaRoomScheduleSwitch(coordinator, entry),
         WavinCalefaRoomTemporaryModeSwitch(coordinator, entry),
         WavinCalefaReturnLimiterPrioritySwitch(coordinator, entry),
-        WavinCalefaAutoReturnSwitch(
-            hass.data[AUTO_RETURN_DATA][entry.entry_id], coordinator, entry
+        WavinCalefaOwnedRegisterSwitch(
+            hass.data[AUTO_RETURN_DATA][entry.entry_id],
+            coordinator,
+            entry,
+            "auto_return_enabled",
+            "mdi:thermometer-auto",
+            ("Automatisk returgrænse", "Automatic return limit"),
+        ),
+        WavinCalefaOwnedRegisterSwitch(
+            hass.data[BRAKE_LEARNING_DATA][entry.entry_id],
+            coordinator,
+            entry,
+            "brake_learning_enabled",
+            "mdi:school",
+            ("Lær bremsens styrke", "Learn brake strength"),
         ),
     ]
     auto_standby: WavinCalefaAutoStandbyManager | None = hass.data.get(
@@ -402,46 +421,40 @@ class WavinCalefaAutoStandbyEnabledSwitch(RestoreEntity, SwitchEntity):
         await self._auto_standby._async_evaluate()  # noqa: SLF001
 
 
-class WavinCalefaAutoReturnSwitch(SwitchEntity):
-    """Let the integration follow the cooling and set the return limit."""
+class WavinCalefaOwnedRegisterSwitch(SwitchEntity):
+    """Let the integration take over one of the unit's settings."""
 
     _attr_has_entity_name = True
     _attr_should_poll = False
-    _attr_icon = "mdi:thermometer-auto"
 
     def __init__(
         self,
-        auto_return: WavinCalefaAutoReturnManager,
+        manager: OwnedRegisterManager,
         coordinator: WavinCalefaCoordinator,
         entry: ConfigEntry,
+        key: str,
+        icon: str,
+        names: tuple[str, str],
     ) -> None:
         """Initialize the switch."""
-        self._auto_return = auto_return
-        self._attr_unique_id = f"{entry.entry_id}_auto_return_enabled"
-        _set_presentation(
-            self,
-            coordinator,
-            entry,
-            GROUP_HEATING,
-            "Automatisk returgrænse",
-            "Automatic return limit",
-        )
+        self._manager = manager
+        self._attr_unique_id = f"{entry.entry_id}_{key}"
+        self._attr_icon = icon
+        _set_presentation(self, coordinator, entry, GROUP_HEATING, *names)
 
     async def async_added_to_hass(self) -> None:
         """Follow the manager, which can turn itself off."""
-        self.async_on_remove(
-            self._auto_return.async_add_listener(self.async_write_ha_state)
-        )
+        self.async_on_remove(self._manager.async_add_listener(self.async_write_ha_state))
 
     @property
     def is_on(self) -> bool:
-        """Return whether the return limit is controlled automatically."""
-        return self._auto_return.enabled
+        """Return whether the feature is on."""
+        return self._manager.enabled
 
     async def async_turn_on(self, **kwargs: object) -> None:
-        """Start controlling the limit."""
-        await self._auto_return.async_set_enabled(True)
+        """Take over the setting."""
+        await self._manager.async_set_enabled(True)
 
     async def async_turn_off(self, **kwargs: object) -> None:
-        """Stop, and put the user's own limit back."""
-        await self._auto_return.async_set_enabled(False)
+        """Stop, and put the user's own value back."""
+        await self._manager.async_set_enabled(False)

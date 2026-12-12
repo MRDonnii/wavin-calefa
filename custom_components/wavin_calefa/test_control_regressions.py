@@ -4,6 +4,7 @@ import asyncio
 import importlib.util
 import json
 import logging
+import math
 from pathlib import Path
 import runpy
 import sys
@@ -498,6 +499,18 @@ def load_module(filename):
 RC = load_module('return_control.py')
 
 
+def load_learning():
+    """brake_learning.py imports from its package; hand it return_control."""
+    source = (ROOT / 'brake_learning.py').read_text().replace('from .return_control', 'from return_control')
+    module = type(sys)('brake_learning')
+    sys.modules['brake_learning'] = module
+    exec(compile(source, 'brake_learning.py', 'exec'), module.__dict__)
+    return module
+
+
+BL = load_learning()
+
+
 def unit(**changes):
     """One reading of a unit that is heating normally."""
     return {'source_inlet_temperature': 70.0, 'source_return_temperature': 41.4,
@@ -604,22 +617,32 @@ class FakeError(Exception):
     pass
 
 
-AutoReturn = load_class('auto_return.py', 'WavinCalefaAutoReturnManager')
+def load_managers():
+    """The shared base and both managers, with fakes for Home Assistant."""
+    env = runpy.run_path(str(ROOT / 'const.py'))
+    env.update(vars(RC))
+    env.update(vars(BL))
+    env.update(
+        __name__='managers', asyncio=asyncio, logging=logging, math=math, Any=object,
+        Store=MemoryStore, callback=lambda f: f,
+        WavinCalefaError=FakeError, HomeAssistantError=FakeError)
+    for filename in ('owned_register.py', 'auto_return.py', 'auto_brake.py'):
+        tree = ast.parse((ROOT / filename).read_text())
+        tree.body = [ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0)] + [
+            node for node in tree.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
+        exec(compile(ast.fix_missing_locations(tree), filename, 'exec'), env)
+    return env
+
+
+MANAGERS = load_managers()
 
 
 class ReturnLimitManager(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         MemoryStore.values = {}
         self.now = 1e9
-        tree = ast.parse((ROOT / 'auto_return.py').read_text())
-        tree.body = [node for node in tree.body if isinstance(node, (ast.Assign, ast.AnnAssign))]
-        env = AutoReturn.__init__.__globals__
-        env.update(logging=logging, __name__='auto_return')
-        exec(compile(tree, 'auto_return.py', 'exec'), env)
-        env.update(vars(RC))
-        env.update(
-            time=SimpleNamespace(time=lambda: self.now), store_key=lambda entry: entry,
-            WavinCalefaError=FakeError, HomeAssistantError=FakeError,
+        MANAGERS.update(
+            time=SimpleNamespace(time=lambda: self.now),
             dt_util=SimpleNamespace(now=lambda: SimpleNamespace(year=2030)))
         self.data = unit()
         self.fail = False
@@ -628,6 +651,9 @@ class ReturnLimitManager(unittest.IsolatedAsyncioTestCase):
         async def write(address, raw):
             if self.fail:
                 raise FakeError('offline')
+            if address == 7717:
+                self.data['return_limiter_max_gain'] = (raw - 65536 if raw > 32767 else raw) / 10
+                return
             self.assertEqual(address, 7716)
             self.writes.append(raw / 100)
             self.data['return_limiter_max_temperature'] = raw / 100
@@ -638,7 +664,7 @@ class ReturnLimitManager(unittest.IsolatedAsyncioTestCase):
         self.manager = self.make()
 
     def make(self):
-        return AutoReturn(
+        return MANAGERS['WavinCalefaAutoReturnManager'](
             SimpleNamespace(states=SimpleNamespace(get=lambda entity: None)),
             SimpleNamespace(entry_id='x', options={}), self.coordinator)
 
@@ -723,6 +749,134 @@ class ReturnLimitManager(unittest.IsolatedAsyncioTestCase):
         await self.manager.async_set_enabled(True)
         await self.run_hours(2, return_limiter_mode=0)
         self.assertEqual((self.manager.status, self.writes), ('mode', []))
+
+    async def test_settings_are_checked_kept_and_used(self):
+        await self.manager.async_set('limit_max', 42)
+        await self.manager.async_set('tempo', 'fast')
+        for key, value in (('limit_max', 51), ('tempo', 'x'), ('step', True)):
+            with self.assertRaises(FakeError):
+                await self.manager.async_set(key, value)
+        self.manager = self.make()
+        await self.manager.async_load()
+        self.assertEqual((self.manager.settings['limit_max'], self.manager.calculator.tempo), (42, 'fast'))
+        await self.manager.async_set_enabled(True)
+        await self.run_hours(3, cvv_return_temperature=45.0, source_return_temperature=46.4)
+        self.assertEqual(self.writes, [41, 42])
+
+    async def test_larger_step(self):
+        await self.manager.async_set('step', 3)
+        await self.manager.async_set_enabled(True)
+        await self.run_hours(0.5)
+        self.assertEqual(self.writes, [43])
+
+    async def test_brake_learning_owns_and_restores_the_gain(self):
+        self.data['return_limiter_max_gain'] = -2.0
+        make = lambda: MANAGERS['WavinCalefaBrakeLearningManager'](
+            None, SimpleNamespace(entry_id='x', options={}), self.coordinator, self.manager)
+        keeper, self.manager = self.manager, make()
+        self.manager._auto_return = keeper
+        await self.manager.async_set('days', 1)
+        await self.manager.async_set_enabled(True)
+        await self.run_hours(25)
+        self.assertEqual((self.data['return_limiter_max_gain'], self.manager.status), (-1.6, 'settling'))
+        await self.manager.async_unload()
+        self.manager = make()
+        self.manager._auto_return = keeper
+        await self.manager.async_load()
+        await self.run_hours(1)
+        self.assertEqual((self.manager.enabled, self.manager.learner.candidate), (True, 1.6))
+        await self.manager.async_set_enabled(False)
+        self.assertEqual(self.data['return_limiter_max_gain'], -2.0)
+        await self.manager.async_set_enabled(True)
+        self.manager.learner.best = 1.2
+        await self.run_hours(0.1)
+        await self.manager.async_keep()
+        self.assertEqual((self.data['return_limiter_max_gain'], self.manager.enabled), (-1.2, False))
+        await self.manager.async_set_enabled(True)
+        await self.run_hours(0.1, return_limiter_max_gain=-3.0)
+        self.assertEqual((self.manager.status, self.manager.learner.best), ('manual', None))
+        self.assertEqual(self.writes, [])
+
+
+class BrakeLearning(unittest.TestCase):
+    """A house whose return swings with the strength; the best one is 1.0."""
+
+    def live(self, learner, days, settings, swing=None, cooling=28.0, outdoor=2.0, start=0.0):
+        swing = swing or (lambda strength: 1.0 + 1.5 * abs(strength - 1.0))
+        now = start
+        while now < start + days * 86400:
+            now += 60
+            strength = learner.wanted
+            wave = math.sin(2 * math.pi * now / 6000) * swing(strength) * math.sqrt(2)
+            warm = cooling(strength) if callable(cooling) else cooling
+            cold = outdoor(now) if callable(outdoor) else outdoor
+            learner.observe(now, unit(
+                cvv_return_temperature=40 + wave, source_inlet_temperature=70.0,
+                source_return_temperature=70.0 - warm, outdoor_temperature=cold), 40.0, None, True)
+            before = learner.wanted
+            learner.decide(now, settings)
+            if learner.wanted != before:
+                learner.applied(now)
+        return now
+
+    def test_finds_the_best_strength_and_stops(self):
+        learner = BL.BrakeLearner()
+        learner.start(2.0)
+        self.live(learner, 18, BL.LearningSettings())
+        self.assertAlmostEqual(learner.best, 1.2 if learner.best > 1 else 0.8)
+        self.assertEqual((learner.phase, learner.wanted), ('done', learner.best))
+
+    def test_goes_stronger_when_that_is_better(self):
+        learner = BL.BrakeLearner()
+        learner.start(0.4)
+        self.live(learner, 30, BL.LearningSettings(weakest=0.1), swing=lambda s: 4 - s)
+        self.assertGreater(learner.best, 2)
+
+    def test_never_leaves_the_range(self):
+        learner, seen = BL.BrakeLearner(), set()
+        learner.start(2.0)
+        settings, now = BL.LearningSettings(weakest=1.5, strongest=2.2), 0.0
+        for _ in range(40):
+            now = self.live(learner, 0.5, settings, start=now)
+            seen.add(learner.wanted)
+        self.assertTrue(all(1.5 <= value <= 2.2 for value in seen), seen)
+
+    def test_too_little_cooling_is_turned_down(self):
+        learner = BL.BrakeLearner()
+        learner.start(2.0)
+        self.live(learner, 30, BL.LearningSettings(target_cooling=25),
+                  cooling=lambda strength: 26.0 if strength >= 2.0 else 23.0)
+        self.assertEqual(learner.best, 2.0)
+        self.assertIn('cooling', [result['verdict'] for result in learner.results])
+
+    def test_no_difference_changes_nothing(self):
+        learner = BL.BrakeLearner()
+        learner.start(2.0)
+        self.live(learner, 18, BL.LearningSettings(), swing=lambda s: 2.4 + 0.05 * s)
+        self.assertEqual((learner.best, learner.phase), (2.0, 'done'))
+
+    def test_changed_weather_is_not_a_result(self):
+        learner = BL.BrakeLearner()
+        learner.start(2.0)
+        self.live(learner, 5, BL.LearningSettings(), outdoor=lambda now: 8.0 if now > 2.1 * 86400 else 2.0)
+        self.assertEqual([r['verdict'] for r in learner.results], ['measured', 'unclear'])
+        self.assertEqual((learner.wanted, learner.rejected), (2.0, []))
+
+    def test_idle_brake_is_left_alone(self):
+        learner = BL.BrakeLearner()
+        learner.start(2.0)
+        for minute in range(5 * 1440):
+            learner.observe(minute * 60, unit(cvv_return_temperature=35.0), 45.0, None, True)
+            learner.decide(minute * 60, BL.LearningSettings())
+        self.assertEqual((learner.phase, learner.wanted), ('not_needed', 2.0))
+
+    def test_survives_storage(self):
+        learner = BL.BrakeLearner()
+        learner.start(2.0)
+        self.live(learner, 3, BL.LearningSettings())
+        again = BL.BrakeLearner.from_dict(json.loads(json.dumps(learner.as_dict())))
+        self.assertEqual(again.as_dict(), learner.as_dict())
+        self.assertIsNone(BL.BrakeLearner.from_dict({'best': 'x'}).best)
 
 
 if __name__ == '__main__':

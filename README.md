@@ -101,7 +101,7 @@ With this feature you choose the **cooling** you want, and the integration keeps
 
 - It follows the district heating supply, but only while the radiators are heating and no hot water is drawn.
 - It learns how much warmer the district heating return is than the radiator return.
-- If you choose your meter's total energy and total volume, it also compares with the cooling the meter really measured, hot water included, and corrects itself slowly (at most 3 °C).
+- If you choose your meter's total energy and total volume, it also compares with the cooling the meter really measured, hot water included, and corrects itself slowly (at most 3 °C, adjustable).
 - It raises the limit only when the limiter actually holds heat back. It moves one degree at a time, up at most once an hour and down at most every half hour. On recorded winter data that is about two changes a day.
 
 It is **off by default** and only ever changes *Max return*. Return mode must be set to Maximum.
@@ -110,7 +110,7 @@ It is **off by default** and only ever changes *Max return*. Return mode must be
 
 ### Setting it up
 
-1. Go to **Settings > Devices & services > Wavin Calefa > Configure**. Choose the meter's total energy and total volume if you have them, and the lowest and highest limit the feature may set (35 and 46 °C by default).
+1. Go to **Settings > Devices & services > Wavin Calefa > Configure**. Choose the meter's total energy and total volume if you have them.
 2. Set **Wanted cooling** to what your heating company requires, plus a small margin.
 3. Turn on **Automatic return limit**.
 
@@ -118,6 +118,10 @@ It is **off by default** and only ever changes *Max return*. Return mode must be
 |---|---|
 | Automatic return limit (switch) | Turn the feature on or off |
 | Wanted cooling (number) | The cooling to aim for |
+| Return limit lowest / highest (numbers) | The range the limit must stay within, 35 to 46 °C by default |
+| Return limit tempo (select) | Slow, Normal or Fast: how eagerly it follows |
+| Return limit largest step (number) | 1 to 3 °C per change |
+| Largest correction from the meter (number) | 0 to 5 °C; 0 turns the correction off |
 | Automatic return limit status (sensor) | What it is doing and why; the numbers behind it are in the attributes |
 | Calculated return limit (sensor) | The limit that fits right now, also shown while the feature is off |
 | Metered cooling last day (sensor) | Only with a meter: volume-weighted cooling over at least a day |
@@ -131,6 +135,33 @@ It is **off by default** and only ever changes *Max return*. Return mode must be
 | Difference between the two returns, Correction from the meter (sensors, diagnostic) | The other parts of the calculation |
 
 A higher wanted cooling gives a lower limit and less heat on cold days. Aim for what you are billed on, not for the highest number possible.
+
+## Optional: learn how hard the limiter brakes
+
+*Return gain* decides how much Calefa lowers the supply for every degree the return is above the limit. If it brakes too hard, the return keeps swinging: too warm, then too cold, round and round. If it brakes too softly, the return stays above the limit. The right value differs from house to house, so this feature finds it by trying:
+
+1. It measures how the unit runs now, for two days by default.
+2. It tries a value one step weaker or stronger for as long, after letting the house settle for six hours.
+3. It keeps the new value only if the result is clearly better (at least 10 %) and the cooling is not below what you want. Otherwise it goes back and tries the other way.
+4. When neither way is better, it stays there and looks again after three weeks.
+
+A trial that goes badly is stopped early. If the weather or the limit changed too much between two measurements, the result is not used. It takes some weeks of heating season to find the best value.
+
+It is **off by default**, can be used with or without the automatic return limit, and protects your own value in the same way. Strengths are shown as positive numbers: 2.0 is a *Return gain* of -2.0.
+
+| Entity | Purpose |
+|---|---|
+| Learn brake strength (switch) | Turn the learning on or off. Off puts your own value back |
+| Keep the learned strength (button) | Make the best value your own, and stop learning |
+| Start learning over (button) | Forget what was learned |
+| Brake strength weakest / strongest (numbers) | The range it may try, 0.4 to 4.0 by default |
+| Brake strength step per trial (number) | How big a change to try at a time |
+| Days per trial (number) | 1 to 7 days; longer is slower but surer |
+| The brake should favour (select) | Even heat, A bit of both, or Good cooling |
+| Brake learning status (sensor) | What it is doing and why |
+| Brake learning latest result (sensor) | The newest conclusion; all measurements are in the attributes |
+| Return swing last day (sensor) | How much the radiator return goes up and down |
+| Brake strength now / best found, Brake learning trial progress (sensors) | Where it is |
 
 ## Installation with HACS
 

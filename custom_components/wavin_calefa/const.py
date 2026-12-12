@@ -33,7 +33,7 @@ MIN_SCAN_INTERVAL = 10
 PORT_SCAN_TIMEOUT = 1.0
 PORT_SCAN_CANDIDATES = (10223, 502, 5020, 5021, 5022, 5023, 1502, 10502, 2000)
 
-PLATFORMS = ["sensor", "binary_sensor", "number", "select", "switch"]
+PLATFORMS = ["sensor", "binary_sensor", "number", "select", "switch", "button"]
 
 UPDATE_INTERVAL = timedelta(seconds=DEFAULT_SCAN_INTERVAL)
 
@@ -87,14 +87,17 @@ DEFAULT_AUTO_STANDBY_DELAY_MINUTES = 15
 AUTO_STANDBY_PUMPSTOP_RETRY_COUNT = 15
 AUTO_STANDBY_PUMPSTOP_RETRY_DELAY_SECONDS = 20
 
-# Optional automatic return limit (auto_return.py). It is switched on and off,
-# and given its wanted cooling, with entities; only the meter and the range the
-# limit must stay within are options.
+# Optional automatic return limit (auto_return.py) and learning of the brake
+# strength (auto_brake.py). Everything is adjusted with entities; only the
+# meter is an option.
 AUTO_RETURN_DATA = f"{DOMAIN}_auto_return"
+BRAKE_LEARNING_DATA = f"{DOMAIN}_brake_learning"
 REGISTER_RETURN_LIMIT = 7716
+REGISTER_RETURN_GAIN = 7717
 RETURN_LIMITER_MODE_MAXIMUM = 2
 CONF_RETURN_ENERGY_ENTITY = "auto_return_energy_entity"
 CONF_RETURN_VOLUME_ENTITY = "auto_return_volume_entity"
+# Only read once, from installations that ran 0.8.0.
 CONF_RETURN_LIMIT_MIN = "auto_return_limit_min"
 CONF_RETURN_LIMIT_MAX = "auto_return_limit_max"
 DEFAULT_RETURN_LIMIT_MIN = 35

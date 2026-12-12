@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import AUTO_RETURN_DATA, BRAKE_LEARNING_DATA, DOMAIN
 from .coordinator import WavinCalefaCoordinator
+from .owned_register import OwnedRegisterManager
 from .entity_helpers import (
     GROUP_DHW,
     GROUP_HEATING,
@@ -82,6 +84,34 @@ async def async_setup_entry(
             WavinCalefaHeatCurveTypeSelect(coordinator, entry),
             WavinCalefaReturnLimiterModeSelect(coordinator, entry),
             WavinCalefaRoomModeSelect(coordinator, entry),
+            WavinCalefaManagerSelect(
+                hass.data[AUTO_RETURN_DATA][entry.entry_id],
+                coordinator,
+                entry,
+                "auto_return_tempo",
+                "tempo",
+                "mdi:speedometer",
+                ("Returgrænse tempo", "Return limit tempo"),
+                {
+                    "slow": ("Rolig", "Slow"),
+                    "normal": ("Normal", "Normal"),
+                    "fast": ("Hurtig", "Fast"),
+                },
+            ),
+            WavinCalefaManagerSelect(
+                hass.data[BRAKE_LEARNING_DATA][entry.entry_id],
+                coordinator,
+                entry,
+                "brake_learning_priority",
+                "priority",
+                "mdi:scale-balance",
+                ("Bremsen skal helst give", "The brake should favour"),
+                {
+                    "calm": ("Jævn varme", "Even heat"),
+                    "balanced": ("Lidt af hvert", "A bit of both"),
+                    "cooling": ("God afkøling", "Good cooling"),
+                },
+            ),
         ]
     )
 
@@ -276,3 +306,49 @@ class WavinCalefaRoomModeSelect(
         await self.coordinator.async_write_holding_register(
             7501, round(temperature * 100) & 0xFFFF
         )
+
+
+class WavinCalefaManagerSelect(SelectEntity):
+    """A choice for the automatic return limit or the learning."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(
+        self,
+        manager: OwnedRegisterManager,
+        coordinator: WavinCalefaCoordinator,
+        entry: ConfigEntry,
+        key: str,
+        setting: str,
+        icon: str,
+        names: tuple[str, str],
+        options: dict[str, tuple[str, str]],
+    ) -> None:
+        """Initialize the control."""
+        self._manager = manager
+        self._setting = setting
+        index = 0 if is_danish(coordinator.hass, entry) else 1
+        self._labels = {value: labels[index] for value, labels in options.items()}
+        self._attr_options = list(self._labels.values())
+        self._attr_icon = icon
+        self._attr_unique_id = f"{entry.entry_id}_{key}"
+        self._attr_name = localized_name(coordinator.hass, entry, *names)
+        self._attr_device_info = control_device_info(
+            coordinator.hass, entry, GROUP_HEATING
+        )
+
+    async def async_added_to_hass(self) -> None:
+        """Follow the manager."""
+        self.async_on_remove(self._manager.async_add_listener(self.async_write_ha_state))
+
+    @property
+    def current_option(self) -> str:
+        """Return the choice."""
+        return self._labels[self._manager.settings[self._setting]]
+
+    async def async_select_option(self, option: str) -> None:
+        """Change the choice."""
+        value = next(key for key, label in self._labels.items() if label == option)
+        await self._manager.async_set(self._setting, value)

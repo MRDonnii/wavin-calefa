@@ -59,15 +59,12 @@
           "auto_standby_enabled": "Enable automatic standby",
           "auto_standby_delay_minutes": "How long everything must stay warm enough before standby engages (minutes)",
           "auto_return_energy_entity": "District heating meter total energy (optional, for the automatic return limit)",
-          "auto_return_volume_entity": "District heating meter total water volume (optional, for the automatic return limit)",
-          "auto_return_limit_min": "Lowest return limit the automatic control may set",
-          "auto_return_limit_max": "Highest return limit the automatic control may set"
+          "auto_return_volume_entity": "District heating meter total water volume (optional, for the automatic return limit)"
         }
       }
     },
     "error": {
       "auto_standby_needs_demand_sources": "Automatic standby needs at least one thermostat or sensor-room configured above.",
-      "auto_return_limits": "The lowest return limit must not be higher than the highest.",
       "auto_return_needs_both_meters": "Choose both the meter's energy and its volume, or leave both empty."
     }
   },

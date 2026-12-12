@@ -59,15 +59,12 @@
           "auto_standby_enabled": "Aktivér automatisk standby",
           "auto_standby_delay_minutes": "Hvor længe alt skal være varmt nok før standby aktiveres (minutter)",
           "auto_return_energy_entity": "Fjernvarmemålerens samlede energi (valgfri, til automatisk returgrænse)",
-          "auto_return_volume_entity": "Fjernvarmemålerens samlede vandmængde (valgfri, til automatisk returgrænse)",
-          "auto_return_limit_min": "Laveste returgrænse automatikken må sætte",
-          "auto_return_limit_max": "Højeste returgrænse automatikken må sætte"
+          "auto_return_volume_entity": "Fjernvarmemålerens samlede vandmængde (valgfri, til automatisk returgrænse)"
         }
       }
     },
     "error": {
       "auto_standby_needs_demand_sources": "Automatisk standby kræver mindst én termostat eller ét sensor-rum konfigureret ovenfor.",
-      "auto_return_limits": "Den laveste returgrænse må ikke være højere end den højeste.",
       "auto_return_needs_both_meters": "Vælg både målerens energi og vandmængde, eller lad begge være tomme."
     }
   },

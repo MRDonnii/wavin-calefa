@@ -27,11 +27,13 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .auto_brake import WavinCalefaBrakeLearningManager
 from .auto_return import WavinCalefaAutoReturnManager
 from .auto_standby import WavinCalefaAutoStandbyManager
 from .const import (
     AUTO_RETURN_DATA,
     AUTO_STANDBY_DATA,
+    BRAKE_LEARNING_DATA,
     CONF_LANGUAGE,
     DEFAULT_LANGUAGE,
     DOMAIN,
@@ -1024,6 +1026,15 @@ async def async_setup_entry(
         for description in AUTO_RETURN_VALUES
         if auto_return.meter_configured or not description.needs_meter
     )
+    learning: WavinCalefaBrakeLearningManager = hass.data[BRAKE_LEARNING_DATA][
+        entry.entry_id
+    ]
+    entities.append(WavinCalefaBrakeLearningStatusSensor(learning, coordinator, entry))
+    entities.append(WavinCalefaBrakeLearningResultSensor(learning, coordinator, entry))
+    entities.extend(
+        WavinCalefaAutoReturnValueSensor(learning, coordinator, entry, description)
+        for description in BRAKE_LEARNING_VALUES
+    )
     async_add_entities(entities)
 
 
@@ -1314,7 +1325,7 @@ class WavinCalefaAutoReturnValueDescription(SensorEntityDescription):
     """Describe one number from the automatic return limit."""
 
     names: tuple[str, str]
-    value: Callable[[WavinCalefaAutoReturnManager], float | None]
+    value: Callable[[Any], float | None]
     needs_meter: bool = False
     state_class: SensorStateClass | None = SensorStateClass.MEASUREMENT
     suggested_display_precision: int | None = 1
@@ -1335,7 +1346,7 @@ AUTO_RETURN_VALUES = (
         icon="mdi:account",
         device_class=SensorDeviceClass.TEMPERATURE,
         native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        value=lambda manager: manager.own_limit,
+        value=lambda manager: manager.own_value,
     ),
     WavinCalefaAutoReturnValueDescription(
         key="auto_return_changes",
@@ -1407,7 +1418,67 @@ class WavinCalefaAutoReturnValueSensor(WavinCalefaAutoReturnSensor):
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
         """Tell when the yearly average started."""
+        if self._key != "auto_return_year_cooling":
+            return None
         year = self._auto_return.calculator.year
-        if self._key != "auto_return_year_cooling" or year is None:
+        if year is None:
             return None
         return {"since": datetime.fromtimestamp(year["since"], timezone.utc).isoformat()}
+
+
+class WavinCalefaBrakeLearningStatusSensor(WavinCalefaAutoReturnStatusSensor):
+    """What the learning is doing, and why."""
+
+    _attr_icon = "mdi:school"
+    _key = "brake_learning_status"
+    _names = ("Bremselæring status", "Brake learning status")
+
+
+class WavinCalefaBrakeLearningResultSensor(WavinCalefaAutoReturnSensor):
+    """The newest conclusion, and everything tried so far."""
+
+    _attr_icon = "mdi:clipboard-check"
+    _unrecorded_attributes = frozenset({"results"})
+    _key = "brake_learning_result"
+    _names = ("Bremselæring seneste resultat", "Brake learning latest result")
+
+    @property
+    def native_value(self) -> str:
+        """Return the newest conclusion."""
+        return self._auto_return.latest_result(self._danish)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return all measurements, newest first."""
+        return {"results": self._auto_return.describe_results(self._danish)}
+
+
+BRAKE_LEARNING_VALUES = (
+    WavinCalefaAutoReturnValueDescription(
+        key="brake_learning_swing",
+        names=("Svingning i returvandet seneste døgn", "Return swing last day"),
+        icon="mdi:sine-wave",
+        native_unit_of_measurement=UnitOfTemperature.KELVIN,
+        value=lambda manager: manager.learner.swing_last_day(),
+    ),
+    WavinCalefaAutoReturnValueDescription(
+        key="brake_learning_strength",
+        names=("Bremsestyrke nu", "Brake strength now"),
+        icon="mdi:car-brake-abs",
+        value=lambda manager: None if manager.current is None else abs(manager.current),
+    ),
+    WavinCalefaAutoReturnValueDescription(
+        key="brake_learning_best",
+        names=("Bremsestyrke bedste fundet", "Brake strength best found"),
+        icon="mdi:trophy",
+        value=lambda manager: manager.learner.best,
+    ),
+    WavinCalefaAutoReturnValueDescription(
+        key="brake_learning_progress",
+        names=("Bremselæring forsøg gennemført", "Brake learning trial progress"),
+        icon="mdi:progress-clock",
+        native_unit_of_measurement=PERCENTAGE,
+        suggested_display_precision=0,
+        value=lambda manager: manager.progress(),
+    ),
+)

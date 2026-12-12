@@ -8,13 +8,22 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
-from .auto_return import WavinCalefaAutoReturnManager, async_release_removed_entry
+from .auto_brake import WavinCalefaBrakeLearningManager
+from .auto_return import WavinCalefaAutoReturnManager
 from .auto_standby import WavinCalefaAutoStandbyManager
-from .const import AUTO_RETURN_DATA, AUTO_STANDBY_DATA, DEMAND_DATA, DOMAIN, PLATFORMS
+from .const import (
+    AUTO_RETURN_DATA,
+    AUTO_STANDBY_DATA,
+    BRAKE_LEARNING_DATA,
+    DEMAND_DATA,
+    DOMAIN,
+    PLATFORMS,
+)
 from .coordinator import WavinCalefaCoordinator
 from .demand import WavinCalefaDemandTracker
 from .entity_helpers import async_link_control_devices
 from .modbus import WavinCalefaClient, WavinCalefaError
+from .owned_register import async_release_removed_entry
 
 LOGGER = logging.getLogger(__name__)
 
@@ -128,6 +137,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await auto_return.async_load()
     hass.data.setdefault(AUTO_RETURN_DATA, {})[entry.entry_id] = auto_return
 
+    brake_learning = WavinCalefaBrakeLearningManager(
+        hass, entry, coordinator, auto_return
+    )
+    await brake_learning.async_load()
+    hass.data.setdefault(BRAKE_LEARNING_DATA, {})[entry.entry_id] = brake_learning
+
     # Reload once the options flow manager has actually applied new options
     # (see config_flow.py) rather than reloading from within the flow
     # itself, which would run before that apply happens and pick up the
@@ -140,6 +155,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Restore runtime switches before the manager can act on the unit.
     await auto_standby.async_setup()
     await auto_return.async_setup()
+    await brake_learning.async_setup()
     return True
 
 
@@ -159,14 +175,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         ).pop(entry.entry_id, None)
         if auto_standby is not None:
             auto_standby.async_unload()
-        auto_return: WavinCalefaAutoReturnManager | None = hass.data.get(
-            AUTO_RETURN_DATA, {}
-        ).pop(entry.entry_id, None)
-        if auto_return is not None:
-            await auto_return.async_unload()
+        for key in (AUTO_RETURN_DATA, BRAKE_LEARNING_DATA):
+            manager = hass.data.get(key, {}).pop(entry.entry_id, None)
+            if manager is not None:
+                await manager.async_unload()
     return unload_ok
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Leave the unit with the user's own return limit."""
-    await async_release_removed_entry(hass, entry)
+    """Leave the unit with the user's own settings."""
+    for manager in (WavinCalefaAutoReturnManager, WavinCalefaBrakeLearningManager):
+        await async_release_removed_entry(hass, entry, manager)

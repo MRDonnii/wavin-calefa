@@ -17,9 +17,9 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .auto_return import WavinCalefaAutoReturnManager
-from .const import AUTO_RETURN_DATA, DOMAIN
+from .const import AUTO_RETURN_DATA, BRAKE_LEARNING_DATA, DOMAIN
 from .coordinator import WavinCalefaCoordinator
+from .owned_register import OwnedRegisterManager
 from .entity_helpers import (
     GROUP_DHW,
     GROUP_HEATING,
@@ -286,8 +286,14 @@ async def async_setup_entry(
     async_add_entities(
         [
             WavinCalefaRoomTemporaryDurationNumber(coordinator, entry),
-            WavinCalefaWantedCoolingNumber(
-                hass.data[AUTO_RETURN_DATA][entry.entry_id], coordinator, entry
+            *(
+                WavinCalefaManagerNumber(
+                    hass.data[description.manager][entry.entry_id],
+                    coordinator,
+                    entry,
+                    description,
+                )
+                for description in MANAGER_NUMBERS
             ),
         ]
     )
@@ -397,41 +403,135 @@ class WavinCalefaRoomTemporaryDurationNumber(
         )
 
 
-class WavinCalefaWantedCoolingNumber(NumberEntity):
-    """The cooling the automatic return limit aims for."""
+@dataclass(frozen=True, kw_only=True)
+class WavinCalefaManagerNumberDescription(NumberEntityDescription):
+    """Describe a setting of the automatic return limit or the learning."""
 
+    manager: str
+    setting: str
+    names: tuple[str, str]
+
+
+# The allowed range comes from the manager's SETTINGS.
+MANAGER_NUMBERS = (
+    WavinCalefaManagerNumberDescription(
+        key="auto_return_min_cooling",
+        manager=AUTO_RETURN_DATA,
+        setting="min_cooling",
+        names=("Ønsket afkøling", "Wanted cooling"),
+        icon="mdi:thermometer-minus",
+        native_step=0.5,
+        native_unit_of_measurement=UnitOfTemperature.KELVIN,
+    ),
+    WavinCalefaManagerNumberDescription(
+        key="auto_return_limit_min",
+        manager=AUTO_RETURN_DATA,
+        setting="limit_min",
+        names=("Returgrænse laveste", "Return limit lowest"),
+        icon="mdi:arrow-collapse-down",
+        native_step=1,
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+    ),
+    WavinCalefaManagerNumberDescription(
+        key="auto_return_limit_max",
+        manager=AUTO_RETURN_DATA,
+        setting="limit_max",
+        names=("Returgrænse højeste", "Return limit highest"),
+        icon="mdi:arrow-collapse-up",
+        native_step=1,
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+    ),
+    WavinCalefaManagerNumberDescription(
+        key="auto_return_step",
+        manager=AUTO_RETURN_DATA,
+        setting="step",
+        names=("Returgrænse største trin", "Return limit largest step"),
+        icon="mdi:stairs",
+        native_step=1,
+        native_unit_of_measurement=UnitOfTemperature.KELVIN,
+    ),
+    WavinCalefaManagerNumberDescription(
+        key="auto_return_max_correction",
+        manager=AUTO_RETURN_DATA,
+        setting="max_correction",
+        names=("Største rettelse fra måleren", "Largest correction from the meter"),
+        icon="mdi:tune-vertical",
+        native_step=0.5,
+        native_unit_of_measurement=UnitOfTemperature.KELVIN,
+    ),
+    WavinCalefaManagerNumberDescription(
+        key="brake_learning_weakest",
+        manager=BRAKE_LEARNING_DATA,
+        setting="weakest",
+        names=("Bremsestyrke svageste", "Brake strength weakest"),
+        icon="mdi:feather",
+        native_step=0.1,
+    ),
+    WavinCalefaManagerNumberDescription(
+        key="brake_learning_strongest",
+        manager=BRAKE_LEARNING_DATA,
+        setting="strongest",
+        names=("Bremsestyrke stærkeste", "Brake strength strongest"),
+        icon="mdi:weight",
+        native_step=0.1,
+    ),
+    WavinCalefaManagerNumberDescription(
+        key="brake_learning_step",
+        manager=BRAKE_LEARNING_DATA,
+        setting="step",
+        names=("Bremsestyrke trin pr. forsøg", "Brake strength step per trial"),
+        icon="mdi:stairs",
+        native_step=0.1,
+    ),
+    WavinCalefaManagerNumberDescription(
+        key="brake_learning_days",
+        manager=BRAKE_LEARNING_DATA,
+        setting="days",
+        names=("Dage pr. forsøg", "Days per trial"),
+        icon="mdi:calendar-clock",
+        native_step=1,
+        native_unit_of_measurement=UnitOfTime.DAYS,
+    ),
+)
+
+
+class WavinCalefaManagerNumber(NumberEntity):
+    """One setting of the automatic return limit or the learning."""
+
+    entity_description: WavinCalefaManagerNumberDescription
     _attr_has_entity_name = True
     _attr_should_poll = False
-    _attr_icon = "mdi:thermometer-minus"
-    _attr_native_min_value = 10
-    _attr_native_max_value = 45
-    _attr_native_step = 0.5
-    _attr_native_unit_of_measurement = UnitOfTemperature.KELVIN
     _attr_mode = NumberMode.BOX
     _attr_entity_category = EntityCategory.CONFIG
 
     def __init__(
         self,
-        auto_return: WavinCalefaAutoReturnManager,
+        manager: OwnedRegisterManager,
         coordinator: WavinCalefaCoordinator,
         entry: ConfigEntry,
+        description: WavinCalefaManagerNumberDescription,
     ) -> None:
         """Initialize the control."""
-        self._auto_return = auto_return
-        self._attr_unique_id = f"{entry.entry_id}_auto_return_min_cooling"
-        self._attr_name = localized_name(
-            coordinator.hass, entry, "Ønsket afkøling", "Wanted cooling"
-        )
+        self.entity_description = description
+        self._manager = manager
+        _, self._attr_native_min_value, self._attr_native_max_value = manager.SETTINGS[
+            description.setting
+        ]
+        self._attr_unique_id = f"{entry.entry_id}_{description.key}"
+        self._attr_name = localized_name(coordinator.hass, entry, *description.names)
         self._attr_device_info = control_device_info(
             coordinator.hass, entry, GROUP_HEATING
         )
 
+    async def async_added_to_hass(self) -> None:
+        """Follow the manager."""
+        self.async_on_remove(self._manager.async_add_listener(self.async_write_ha_state))
+
     @property
     def native_value(self) -> float:
-        """Return the wanted cooling."""
-        return self._auto_return.min_cooling
+        """Return the setting."""
+        return self._manager.settings[self.entity_description.setting]
 
     async def async_set_native_value(self, value: float) -> None:
-        """Choose the wanted cooling."""
-        await self._auto_return.async_set_min_cooling(value)
-        self.async_write_ha_state()
+        """Change the setting."""
+        await self._manager.async_set(self.entity_description.setting, value)
