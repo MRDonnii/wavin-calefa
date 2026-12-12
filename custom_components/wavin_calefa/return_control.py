@@ -87,6 +87,9 @@ class ReturnLimitCalculator:
     year: dict[str, float] | None = None
     last_at: float | None = None
     odd_since: float | None = None
+    holding: bool = False
+    # One row per hour: [hour number, seconds heating, seconds held back]
+    hours: list[list[float]] = field(default_factory=list)
 
     # -- persistence ------------------------------------------------------
     def as_dict(self) -> dict[str, Any]:
@@ -100,6 +103,7 @@ class ReturnLimitCalculator:
             "changed_at": self.changed_at,
             "meter": self.meter,
             "year": self.year,
+            "hours": self.hours,
         }
 
     @classmethod
@@ -121,14 +125,15 @@ class ReturnLimitCalculator:
         if correction is not None:
             result.correction = correction
         result.changed_at = _number(saved.get("changed_at"), 0, 1e12)
-        meter = saved.get("meter")
-        if isinstance(meter, list) and all(
-            isinstance(row, list)
-            and len(row) == 3
-            and all(_number(cell, 0, 1e12) is not None for cell in row)
-            for row in meter
-        ):
-            result.meter = [list(row) for row in meter]
+        for key in ("meter", "hours"):
+            rows = saved.get(key)
+            if isinstance(rows, list) and all(
+                isinstance(row, list)
+                and len(row) == 3
+                and all(_number(cell, 0, 1e12) is not None for cell in row)
+                for row in rows
+            ):
+                setattr(result, key, [list(row) for row in rows])
         year = saved.get("year")
         if isinstance(year, dict) and all(
             _number(year.get(key), 0, 1e12) is not None
@@ -213,6 +218,15 @@ class ReturnLimitCalculator:
 
         if heating and radiator is not None and radiator >= limit - BRAKING_MARGIN:
             self.braking_at = now
+        self.holding = heating and radiator is not None and radiator >= limit
+        hour = now // 3600
+        if not self.hours or self.hours[-1][0] != hour:
+            self.hours = [row for row in self.hours if hour - 24 < row[0] < hour]
+            self.hours.append([hour, 0.0, 0.0])
+        if heating:
+            self.hours[-1][1] += elapsed
+            if self.holding:
+                self.hours[-1][2] += elapsed
 
         # A hot water tap pulls the shared supply and return away from what
         # the radiators cause, so those readings say nothing about heating.
@@ -253,6 +267,13 @@ class ReturnLimitCalculator:
                 self.correction = _clamp(
                     self.correction + rate * elapsed / 3600, *CORRECTION_RANGE
                 )
+
+    def held_back_share(self) -> float | None:
+        """Return how much of the heating time of the last day was held back."""
+        heating = sum(row[1] for row in self.hours)
+        if heating < 1800:
+            return None
+        return 100 * sum(row[2] for row in self.hours) / heating
 
     # -- decision ---------------------------------------------------------
     def ready(self, now: float) -> bool:

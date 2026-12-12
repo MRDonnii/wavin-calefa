@@ -2,6 +2,16 @@
 
 All notable changes to Wavin Calefa are documented in this file.
 
+## [0.8.1] - 2026-12-12
+
+### Added
+
+- Sensors that show what the automatic return limit does: whether the limit
+  holds heat back now and how much of the last day it did, the latest change
+  with time and reason, number of changes, your own limit, metered cooling this
+  year, and the numbers used in the calculation. The measuring sensors also
+  work while the feature is off, so before and after can be compared.
+
 ## [0.8.0] - 2026-12-12
 
 ### Added

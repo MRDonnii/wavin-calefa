@@ -16,8 +16,10 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .auto_return import WavinCalefaAutoReturnManager
 from .auto_standby import WavinCalefaAutoStandbyManager
 from .const import (
+    AUTO_RETURN_DATA,
     AUTO_STANDBY_DATA,
     CONF_LANGUAGE,
     DEFAULT_LANGUAGE,
@@ -27,6 +29,7 @@ from .const import (
     LANGUAGE_EN,
 )
 from .coordinator import WavinCalefaCoordinator
+from .entity_helpers import localized_name
 
 
 DEVICE_TYPE_NAMES = {2: "DHW-201 Calefa", 3: "Sentio"}
@@ -254,6 +257,11 @@ async def async_setup_entry(
                 ),
             ]
         )
+    entities.append(
+        WavinCalefaHoldingBackSensor(
+            hass.data[AUTO_RETURN_DATA][entry.entry_id], coordinator, entry
+        )
+    )
     async_add_entities(entities)
 
 
@@ -436,3 +444,42 @@ class WavinCalefaAutoStandbyAllRoomsWarmSensor(_WavinCalefaAutoStandbyBinarySens
     def is_on(self) -> bool:
         """Return true if every configured room is warm enough."""
         return self._auto_standby.all_warm
+
+
+class WavinCalefaHoldingBackSensor(BinarySensorEntity):
+    """Whether the return limiter holds heat back right now."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+    _attr_icon = "mdi:hand-back-right"
+
+    def __init__(
+        self,
+        auto_return: WavinCalefaAutoReturnManager,
+        coordinator: WavinCalefaCoordinator,
+        entry: ConfigEntry,
+    ) -> None:
+        """Initialize the sensor."""
+        self._auto_return = auto_return
+        self._attr_unique_id = f"{entry.entry_id}_auto_return_holding_back"
+        self._attr_name = localized_name(
+            coordinator.hass,
+            entry,
+            "Returgrænsen holder varme tilbage",
+            "Return limit holds heat back",
+        )
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name=entry.title,
+        )
+
+    async def async_added_to_hass(self) -> None:
+        """Follow the manager."""
+        self.async_on_remove(
+            self._auto_return.async_add_listener(self.async_write_ha_state)
+        )
+
+    @property
+    def is_on(self) -> bool:
+        """Return true while the radiator return is at or above the limit."""
+        return self._auto_return.calculator.holding

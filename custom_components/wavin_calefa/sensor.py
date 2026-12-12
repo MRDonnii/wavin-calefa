@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -1015,8 +1016,14 @@ async def async_setup_entry(
     ]
     entities.append(WavinCalefaAutoReturnStatusSensor(auto_return, coordinator, entry))
     entities.append(WavinCalefaCalculatedLimitSensor(auto_return, coordinator, entry))
+    entities.append(WavinCalefaLastLimitChangeSensor(auto_return, coordinator, entry))
     if auto_return.meter_configured:
         entities.append(WavinCalefaMeteredCoolingSensor(auto_return, coordinator, entry))
+    entities.extend(
+        WavinCalefaAutoReturnValueSensor(auto_return, coordinator, entry, description)
+        for description in AUTO_RETURN_VALUES
+        if auto_return.meter_configured or not description.needs_meter
+    )
     async_add_entities(entities)
 
 
@@ -1271,3 +1278,136 @@ class WavinCalefaMeteredCoolingSensor(WavinCalefaAutoReturnSensor):
     def native_value(self) -> float | None:
         """Return the metered cooling."""
         return self._auto_return.recent_cooling()
+
+
+class WavinCalefaLastLimitChangeSensor(WavinCalefaAutoReturnSensor):
+    """The latest change the automatic return limit made."""
+
+    _attr_icon = "mdi:history"
+    _unrecorded_attributes = frozenset({"changes"})
+    _key = "auto_return_last_change"
+    _names = ("Seneste ændring af returgrænse", "Latest return limit change")
+
+    @property
+    def native_value(self) -> str:
+        """Return the change as text, for example 40 → 41 °C."""
+        if not self._auto_return.changes:
+            return "Ingen endnu" if self._danish else "None yet"
+        change = self._auto_return.changes[-1]
+        before = "?" if change["from"] is None else f"{change['from']:g}"
+        return f"{before} → {change['to']:g} °C"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return when and why, and the earlier changes."""
+        changes = self._auto_return.describe_changes(self._danish)
+        latest = changes[0] if changes else {}
+        return {
+            "time": latest.get("time"),
+            "reason": latest.get("reason"),
+            "changes": changes,
+        }
+
+
+@dataclass(frozen=True, kw_only=True)
+class WavinCalefaAutoReturnValueDescription(SensorEntityDescription):
+    """Describe one number from the automatic return limit."""
+
+    names: tuple[str, str]
+    value: Callable[[WavinCalefaAutoReturnManager], float | None]
+    needs_meter: bool = False
+    state_class: SensorStateClass | None = SensorStateClass.MEASUREMENT
+    suggested_display_precision: int | None = 1
+
+
+AUTO_RETURN_VALUES = (
+    WavinCalefaAutoReturnValueDescription(
+        key="auto_return_held_back",
+        names=("Varme holdt tilbage seneste døgn", "Heat held back last day"),
+        icon="mdi:hand-back-right",
+        native_unit_of_measurement=PERCENTAGE,
+        suggested_display_precision=0,
+        value=lambda manager: manager.calculator.held_back_share(),
+    ),
+    WavinCalefaAutoReturnValueDescription(
+        key="auto_return_own_limit",
+        names=("Din egen returgrænse", "Your own return limit"),
+        icon="mdi:account",
+        device_class=SensorDeviceClass.TEMPERATURE,
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        value=lambda manager: manager.own_limit,
+    ),
+    WavinCalefaAutoReturnValueDescription(
+        key="auto_return_changes",
+        names=("Ændringer af returgrænse seneste døgn", "Return limit changes last day"),
+        icon="mdi:counter",
+        suggested_display_precision=0,
+        value=lambda manager: manager.changes_last_day,
+    ),
+    WavinCalefaAutoReturnValueDescription(
+        key="auto_return_supply",
+        names=("Fjernvarme fremløb gennemsnit", "District heating supply average"),
+        icon="mdi:thermometer-high",
+        device_class=SensorDeviceClass.TEMPERATURE,
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        value=lambda manager: manager.calculator.supply,
+    ),
+    WavinCalefaAutoReturnValueDescription(
+        key="auto_return_offset",
+        names=("Forskel mellem de to returtemperaturer", "Difference between the two returns"),
+        icon="mdi:arrow-expand-vertical",
+        native_unit_of_measurement=UnitOfTemperature.KELVIN,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value=lambda manager: manager.calculator.offset,
+    ),
+    WavinCalefaAutoReturnValueDescription(
+        key="auto_return_correction",
+        names=("Rettelse ud fra måleren", "Correction from the meter"),
+        icon="mdi:tune-vertical",
+        native_unit_of_measurement=UnitOfTemperature.KELVIN,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        needs_meter=True,
+        value=lambda manager: manager.calculator.correction,
+    ),
+    WavinCalefaAutoReturnValueDescription(
+        key="auto_return_year_cooling",
+        names=("Målt afkøling i år", "Metered cooling this year"),
+        icon="mdi:calendar-range",
+        native_unit_of_measurement=UnitOfTemperature.KELVIN,
+        needs_meter=True,
+        value=lambda manager: manager.calculator.year_cooling(),
+    ),
+)
+
+
+class WavinCalefaAutoReturnValueSensor(WavinCalefaAutoReturnSensor):
+    """One of the numbers behind the automatic return limit."""
+
+    entity_description: WavinCalefaAutoReturnValueDescription
+
+    def __init__(
+        self,
+        auto_return: WavinCalefaAutoReturnManager,
+        coordinator: WavinCalefaCoordinator,
+        entry: ConfigEntry,
+        description: WavinCalefaAutoReturnValueDescription,
+    ) -> None:
+        """Initialize the sensor."""
+        self._key = description.key
+        self._names = description.names
+        self.entity_description = description
+        super().__init__(auto_return, coordinator, entry)
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the number."""
+        value = self.entity_description.value(self._auto_return)
+        return None if value is None else round(value, 1)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Tell when the yearly average started."""
+        year = self._auto_return.calculator.year
+        if self._key != "auto_return_year_cooling" or year is None:
+            return None
+        return {"since": datetime.fromtimestamp(year["since"], timezone.utc).isoformat()}

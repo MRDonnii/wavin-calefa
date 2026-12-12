@@ -121,6 +121,14 @@ It is **off by default** and only ever changes *Max return*. Return mode must be
 | Automatic return limit status (sensor) | What it is doing and why; the numbers behind it are in the attributes |
 | Calculated return limit (sensor) | The limit that fits right now, also shown while the feature is off |
 | Metered cooling last day (sensor) | Only with a meter: volume-weighted cooling over at least a day |
+| Metered cooling this year (sensor) | Only with a meter: the average since 1 January, or since the feature was installed |
+| Return limit holds heat back (binary sensor) | On while the radiator return is at or above the limit |
+| Heat held back last day (sensor) | Share of the heating time the limiter was holding back |
+| Latest return limit change (sensor) | For example *40 → 41 °C*, with the time, the reason and the last 30 changes in the attributes |
+| Return limit changes last day (sensor) | How many times the limit was moved |
+| Your own return limit (sensor) | The limit that is put back when the feature is turned off |
+| District heating supply average (sensor) | The supply temperature used in the calculation |
+| Difference between the two returns, Correction from the meter (sensors, diagnostic) | The other parts of the calculation |
 
 A higher wanted cooling gives a lower limit and less heat on cold days. Aim for what you are billed on, not for the highest number possible.
 

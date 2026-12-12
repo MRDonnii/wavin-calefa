@@ -580,6 +580,16 @@ class ReturnLimit(unittest.TestCase):
         self.assertEqual(calc.meter[-1][1], 3)
         self.assertEqual(calc.year['energy'], 3)
 
+    def test_share_of_heating_time_held_back(self):
+        calc = RC.ReturnLimitCalculator()
+        self.assertIsNone(calc.held_back_share())
+        now = follow(calc, 0, 6)
+        now = follow(calc, now, 6, cvv_return_temperature=35.0)
+        now = follow(calc, now, 6, cvv_valve_position=0)
+        self.assertAlmostEqual(calc.held_back_share(), 50, delta=0.5)
+        follow(calc, now, 30, cvv_return_temperature=35.0)
+        self.assertEqual(calc.held_back_share(), 0)
+
     def test_survives_damaged_storage(self):
         for saved in (None, 5, {'meter': [[1]], 'offset': 'x', 'year': {'year': 1}}):
             calc = RC.ReturnLimitCalculator.from_dict(saved)
@@ -650,6 +660,9 @@ class ReturnLimitManager(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.manager.status, 'steady')
         await self.manager.async_set_enabled(False)
         self.assertEqual(self.writes[-1], 40)
+        self.assertEqual([c['reason'] for c in self.manager.changes], ['raised'] * 3 + ['restored'])
+        self.assertEqual((self.manager.changes[0]['from'], self.manager.changes[0]['to']), (40, 41))
+        self.assertEqual(self.manager.changes_last_day, 4)
 
     async def test_manual_change_wins(self):
         await self.manager.async_set_enabled(True)

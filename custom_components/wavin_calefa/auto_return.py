@@ -46,6 +46,14 @@ FAILSAFE_AFTER = 30 * 60
 WRITE_RETRY = 10 * 60
 SAVE_INTERVAL = 15 * 60
 MANUAL_CONFIRMATIONS = 2
+MAX_CHANGES = 30
+
+REASONS = {
+    "raised": ("Afkøling nok til mere varme", "Enough cooling for more heat"),
+    "lowered": ("For at holde den ønskede afkøling", "To keep the wanted cooling"),
+    "failsafe": ("Målinger mangler", "Readings are missing"),
+    "restored": ("Slået fra, din egen grænse sat tilbage", "Turned off, your own limit restored"),
+}
 
 ENERGY_TO_KWH = {"Wh": 0.001, "kWh": 1.0, "MWh": 1000.0, "GJ": 277.7778, "MJ": 0.2777778}
 VOLUME_TO_M3 = {"m³": 1.0, "m3": 1.0, "L": 0.001, "l": 0.001}
@@ -132,6 +140,7 @@ class WavinCalefaAutoReturnManager:
         self.min_cooling = DEFAULT_MIN_COOLING
         self.status = "off"
         self.calculator = ReturnLimitCalculator()
+        self.changes: list[dict[str, Any]] = []
         self._original: float | None = None
         self._written: float | None = None
         self._pending: float | None = None
@@ -179,6 +188,31 @@ class WavinCalefaAutoReturnManager:
         value = self.calculator.recent_cooling(time.time())
         return None if value is None else round(value, 1)
 
+    @property
+    def own_limit(self) -> float | None:
+        """Return the limit the user chose."""
+        return self._original if self.enabled else self.current_limit
+
+    @property
+    def changes_last_day(self) -> int:
+        """Return how many times the limit was moved during the last day."""
+        since = time.time() - 24 * 3600
+        return sum(change["at"] > since for change in self.changes)
+
+    def describe_changes(self, danish: bool) -> list[dict[str, Any]]:
+        """Return the newest changes first, ready to show."""
+        return [
+            {
+                "time": dt_util.as_local(
+                    dt_util.utc_from_timestamp(change["at"])
+                ).isoformat(timespec="minutes"),
+                "from": change["from"],
+                "to": change["to"],
+                "reason": REASONS[change["reason"]][0 if danish else 1],
+            }
+            for change in reversed(self.changes)
+        ]
+
     def status_text(self, danish: bool) -> str:
         """Return the short status."""
         return STATUS_TEXT[self.status][0 if danish else 1]
@@ -190,7 +224,7 @@ class WavinCalefaAutoReturnManager:
         return {
             "description": STATUS_TEXT[self.status][2 if danish else 3],
             "minimum_cooling": self.min_cooling,
-            "own_limit": self._original,
+            "own_limit": self.own_limit,
             "current_limit": self.current_limit,
             "calculated_limit": self.ideal_limit,
             "limiter_holds_heat_back": calc.braking(time.time()),
@@ -230,6 +264,11 @@ class WavinCalefaAutoReturnManager:
         self._original = saved.get("original")
         self._written = saved.get("written")
         self._pending = saved.get("pending")
+        self.changes = [
+            change
+            for change in saved.get("changes") or []
+            if isinstance(change, dict) and change.get("reason") in REASONS
+        ]
         self.calculator = ReturnLimitCalculator.from_dict(saved.get("calculator"))
 
     async def async_setup(self) -> None:
@@ -256,6 +295,7 @@ class WavinCalefaAutoReturnManager:
                 "original": self._original,
                 "written": self._written,
                 "pending": self._pending,
+                "changes": self.changes,
                 "calculator": self.calculator.as_dict(),
             }
         )
@@ -380,7 +420,7 @@ class WavinCalefaAutoReturnManager:
             elif now - self._invalid_since >= FAILSAFE_AFTER and limit is not None:
                 self.status = "failsafe"
                 if self._original is not None and limit != self._original and now >= self._retry_at:
-                    await self._async_try_write(now, self._original)
+                    await self._async_try_write(now, self._original, "failsafe")
                     if self.status != "write_error":
                         self.status = "failsafe"
             return
@@ -395,7 +435,9 @@ class WavinCalefaAutoReturnManager:
             return
         target = self.calculator.next_limit(now, limit, self.min_cooling, low, high)
         if target is not None:
-            await self._async_try_write(now, target)
+            await self._async_try_write(
+                now, target, "raised" if target > limit else "lowered"
+            )
             if self.status == "write_error":
                 return
             limit = target
@@ -420,20 +462,25 @@ class WavinCalefaAutoReturnManager:
                 return True
         return False
 
-    async def _async_write(self, value: float) -> None:
+    async def _async_write(self, value: float, reason: str) -> None:
         """Write a limit. The intent is saved first, so a restart is safe."""
+        previous = self.current_limit
         self._pending = value
         await self._async_save()
         await self.coordinator.async_write_holding_register(
             REGISTER_RETURN_LIMIT, round(value * 100)
         )
+        self.changes.append(
+            {"at": time.time(), "from": previous, "to": value, "reason": reason}
+        )
+        del self.changes[:-MAX_CHANGES]
         self._written = value
         self._pending = None
 
-    async def _async_try_write(self, now: float, value: float) -> None:
+    async def _async_try_write(self, now: float, value: float, reason: str) -> None:
         previous = self.current_limit
         try:
-            await self._async_write(value)
+            await self._async_write(value, reason)
         except (WavinCalefaError, ValueError) as err:
             LOGGER.warning("Could not change the return limit to %s: %s", value, err)
             self._retry_at = now + WRITE_RETRY
@@ -454,7 +501,7 @@ class WavinCalefaAutoReturnManager:
             or not self._owns(limit)
         ):
             return
-        await self._async_write(self._original)
+        await self._async_write(self._original, "restored")
 
 
 def store_key(entry_id: str) -> str:
