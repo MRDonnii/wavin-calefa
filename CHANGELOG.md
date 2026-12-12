@@ -2,6 +2,20 @@
 
 All notable changes to Wavin Calefa are documented in this file.
 
+## [0.8.0] - 2026-12-12
+
+### Added
+
+- Optional automatic return limit, off by default. Choose the cooling you
+  want, and the integration follows the district heating supply, the returns
+  and, if configured, the meter, and moves the return limit to match. Your own
+  limit is restored when it is switched off, when readings are missing, or
+  when the integration is removed. A change made by hand always wins. See the
+  README.
+- New entities: automatic return limit (switch), wanted cooling (number),
+  automatic return limit status, calculated return limit and, with a meter
+  configured, metered cooling last day (sensors).
+
 ## [0.7.16] - 2026-11-22
 
 ### Changed

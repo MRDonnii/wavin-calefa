@@ -1,0 +1,317 @@
+"""Pure calculation for the automatic return limit. No Home Assistant imports.
+
+Calefa's own return limiter compares the radiator return (CVV) with one fixed
+number and lowers the supply when the return is above it. What the district
+heating company bills on is the cooling: supply minus return at the meter,
+averaged over the water used. The supply varies, so a fixed return limit is
+too strict when the supply is hot and too loose when it is cold.
+
+The limit that gives the wanted cooling is
+
+    limit = supply - minimum cooling - offset + correction
+
+* supply: filtered, and only sampled while radiators are actually heating,
+  because the sensor cools down when no water flows.
+* offset: how much warmer the district heating return is than the radiator
+  return. Learned continuously, as it depends on the heat exchanger.
+* correction: slowly moves the limit until the cooling the *meter* measured
+  fits the target. This covers hot water and sensor errors, which the first
+  three terms cannot see. Without a meter it fades to zero.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+from typing import Any
+
+# kWh per m3 per degree for water at district heating return temperature.
+WATER_KWH_PER_M3_K = 1.15
+
+# Slow on purpose: replayed on recorded winter data, a half hour filter moved
+# the limit back and forth ten times a day, two hours about twice.
+SUPPLY_TAU = 2 * 3600
+OFFSET_TAU = 6 * 3600
+OFFSET_DEFAULT = 1.4
+OFFSET_RANGE = (0.0, 4.0)
+CORRECTION_RANGE = (-3.0, 3.0)
+CORRECTION_GAIN = 0.03  # degrees per hour, per degree of cooling error
+CORRECTION_MAX_RATE = 0.1  # degrees per hour
+CORRECTION_FADE_TAU = 24 * 3600
+
+MIN_VALVE_OPEN = 5.0
+SUPPLY_RANGE = (40.0, 110.0)
+RETURN_RANGE = (10.0, 80.0)
+SUPPLY_MIN_SAMPLE_TIME = 20 * 60
+SUPPLY_MAX_AGE = 45 * 60
+MAX_SAMPLE_GAP = 5 * 60
+
+BRAKING_MARGIN = 1.0
+BRAKING_MEMORY = 60 * 60
+
+STEP = 1.0
+RAISE_INTERVAL = 60 * 60
+LOWER_INTERVAL = 30 * 60
+
+METER_INTERVAL = 15 * 60
+METER_WINDOW = 24 * 3600
+METER_MAX_WINDOW = 72 * 3600
+METER_MIN_ENERGY = 30.0
+METER_GLITCH_TIME = 3600
+METER_MAX_POWER = 60.0  # kWh per hour; anything above is a bad reading
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
+
+
+def _number(value: Any, low: float, high: float) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) and low <= value <= high else None
+
+
+@dataclass
+class ReturnLimitCalculator:
+    """Follow the installation and work out which return limit fits."""
+
+    supply: float | None = None
+    supply_time: float = 0.0
+    supply_at: float | None = None
+    offset: float = OFFSET_DEFAULT
+    correction: float = 0.0
+    braking_at: float | None = None
+    changed_at: float | None = None
+    meter: list[list[float]] = field(default_factory=list)
+    year: dict[str, float] | None = None
+    last_at: float | None = None
+    odd_since: float | None = None
+
+    # -- persistence ------------------------------------------------------
+    def as_dict(self) -> dict[str, Any]:
+        """Return everything worth keeping over a restart."""
+        return {
+            "supply": self.supply,
+            "supply_time": self.supply_time,
+            "supply_at": self.supply_at,
+            "offset": self.offset,
+            "correction": self.correction,
+            "changed_at": self.changed_at,
+            "meter": self.meter,
+            "year": self.year,
+        }
+
+    @classmethod
+    def from_dict(cls, saved: dict[str, Any] | None) -> "ReturnLimitCalculator":
+        """Restore, ignoring anything that is missing or damaged."""
+        result = cls()
+        if not isinstance(saved, dict):
+            return result
+        supply = _number(saved.get("supply"), *SUPPLY_RANGE)
+        supply_at = _number(saved.get("supply_at"), 0, 1e12)
+        if supply is not None and supply_at is not None:
+            result.supply = supply
+            result.supply_at = supply_at
+            result.supply_time = _number(saved.get("supply_time"), 0, 1e12) or 0.0
+        offset = _number(saved.get("offset"), *OFFSET_RANGE)
+        if offset is not None:
+            result.offset = offset
+        correction = _number(saved.get("correction"), *CORRECTION_RANGE)
+        if correction is not None:
+            result.correction = correction
+        result.changed_at = _number(saved.get("changed_at"), 0, 1e12)
+        meter = saved.get("meter")
+        if isinstance(meter, list) and all(
+            isinstance(row, list)
+            and len(row) == 3
+            and all(_number(cell, 0, 1e12) is not None for cell in row)
+            for row in meter
+        ):
+            result.meter = [list(row) for row in meter]
+        year = saved.get("year")
+        if isinstance(year, dict) and all(
+            _number(year.get(key), 0, 1e12) is not None
+            for key in ("year", "since", "energy", "volume")
+        ):
+            result.year = dict(year)
+        return result
+
+    # -- measurements -----------------------------------------------------
+    def add_meter(self, now: float, year: int, energy: float, volume: float) -> None:
+        """Store a reading of the meter's total counters (kWh and m3)."""
+        if self.meter:
+            last_at, last_energy, last_volume = self.meter[-1]
+            elapsed = now - last_at
+            if (
+                elapsed < 0
+                or energy < last_energy
+                or volume < last_volume
+                or energy - last_energy > METER_MAX_POWER * elapsed / 3600 + 2
+            ):
+                # A single bad reading is ignored. If it lasts, the meter or
+                # the clock really changed and the history starts over.
+                if self.odd_since is None or now < self.odd_since:
+                    self.odd_since = now
+                if now - self.odd_since < METER_GLITCH_TIME:
+                    return
+                self.meter = []
+                self.year = None
+            elif elapsed < METER_INTERVAL:
+                self.odd_since = None
+                return
+        self.odd_since = None
+        self.meter.append([now, energy, volume])
+        while len(self.meter) > 2 and self.meter[1][0] <= now - METER_MAX_WINDOW:
+            self.meter.pop(0)
+        if self.year is None or int(self.year["year"]) != year:
+            self.year = {
+                "year": year, "since": now, "energy": energy, "volume": volume
+            }
+
+    @staticmethod
+    def _cooling(energy: float, volume: float) -> float | None:
+        if energy <= 0 or volume <= 0:
+            return None
+        return _number(energy / volume / WATER_KWH_PER_M3_K, 0.5, 90)
+
+    def recent_cooling(self, now: float) -> float | None:
+        """Cooling over the last day; longer when little heat was used."""
+        if len(self.meter) < 2 or now - self.meter[-1][0] > 3 * 3600:
+            return None
+        last = self.meter[-1]
+        for first in reversed(self.meter[:-1]):
+            if (
+                last[0] - first[0] >= METER_WINDOW
+                and last[1] - first[1] >= METER_MIN_ENERGY
+            ):
+                return self._cooling(last[1] - first[1], last[2] - first[2])
+        return None
+
+    def year_cooling(self) -> float | None:
+        """Cooling since the turn of the year, or since measuring started."""
+        if self.year is None or not self.meter:
+            return None
+        energy = self.meter[-1][1] - self.year["energy"]
+        if energy < METER_MIN_ENERGY:
+            return None
+        return self._cooling(energy, self.meter[-1][2] - self.year["volume"])
+
+    def observe(
+        self, now: float, data: dict[str, Any], limit: float, target: float
+    ) -> None:
+        """Take in one reading of the unit."""
+        elapsed = 0.0 if self.last_at is None else now - self.last_at
+        self.last_at = now
+        if not 0 <= elapsed <= MAX_SAMPLE_GAP:
+            elapsed = 0.0
+
+        heating = is_heating(data)
+        supply = _number(data.get("source_inlet_temperature"), *SUPPLY_RANGE)
+        back = _number(data.get("source_return_temperature"), *RETURN_RANGE)
+        radiator = _number(data.get("cvv_return_temperature"), *RETURN_RANGE)
+
+        if heating and radiator is not None and radiator >= limit - BRAKING_MARGIN:
+            self.braking_at = now
+
+        # A hot water tap pulls the shared supply and return away from what
+        # the radiators cause, so those readings say nothing about heating.
+        tapping = (_number(data.get("domestic_cold_water_flow"), 0, 1e6) or 0) > 0
+        if heating and not tapping:
+            if supply is not None:
+                if self.supply is None or now - (self.supply_at or 0) > 3 * 3600:
+                    self.supply = supply
+                    self.supply_time = 0.0
+                else:
+                    self.supply += (supply - self.supply) * (
+                        1
+                        - math.exp(
+                            # A plain average until enough has been measured.
+                            -elapsed / min(SUPPLY_TAU, max(self.supply_time, 60))
+                        )
+                    )
+                    self.supply_time += elapsed
+                self.supply_at = now
+            if back is not None and radiator is not None:
+                offset = _clamp(back - radiator, *OFFSET_RANGE)
+                self.offset += (offset - self.offset) * (
+                    1 - math.exp(-elapsed / OFFSET_TAU)
+                )
+
+        cooling = self.recent_cooling(now)
+        if cooling is None:
+            self.correction *= math.exp(-elapsed / CORRECTION_FADE_TAU)
+        elif heating:
+            rate = _clamp(
+                (cooling - target) * CORRECTION_GAIN,
+                -CORRECTION_MAX_RATE,
+                CORRECTION_MAX_RATE,
+            )
+            # Only loosen beyond the formula while the limiter holds heat back.
+            # Winding up when nothing depends on it would have to be undone.
+            if rate < 0 or self.correction < 0 or self.braking(now):
+                self.correction = _clamp(
+                    self.correction + rate * elapsed / 3600, *CORRECTION_RANGE
+                )
+
+    # -- decision ---------------------------------------------------------
+    def ready(self, now: float) -> bool:
+        """Return whether the supply temperature is known well enough."""
+        return (
+            self.supply is not None
+            and self.supply_at is not None
+            and self.supply_time >= SUPPLY_MIN_SAMPLE_TIME
+            and now - self.supply_at <= SUPPLY_MAX_AGE
+        )
+
+    def braking(self, now: float) -> bool:
+        """Return whether the limiter recently held heat back."""
+        return self.braking_at is not None and now - self.braking_at <= BRAKING_MEMORY
+
+    def ideal(self, target: float, low: float, high: float) -> float | None:
+        """Return the limit that gives the wanted cooling right now."""
+        if self.supply is None:
+            return None
+        return _clamp(
+            self.supply - target - self.offset + self.correction, low, high
+        )
+
+    def next_limit(
+        self, now: float, limit: float, target: float, low: float, high: float
+    ) -> float | None:
+        """Return a new limit, or None when it should be left alone.
+
+        One degree at a time, quicker down than up, and up only when the
+        limiter actually holds heat back.
+        """
+        ideal = self.ideal(target, low, high)
+        if ideal is None or not self.ready(now):
+            return None
+        since = math.inf if self.changed_at is None else now - self.changed_at
+        if since < 0:
+            since = math.inf
+        if ideal <= limit - STEP and since >= LOWER_INTERVAL:
+            return max(low, limit - STEP)
+        if ideal >= limit + STEP and since >= RAISE_INTERVAL and self.braking(now):
+            return min(high, limit + STEP)
+        return None
+
+
+def is_heating(data: dict[str, Any]) -> bool:
+    """Return whether district heating water flows to the radiators."""
+    valve = _number(data.get("cvv_valve_position"), 0, 101)
+    return data.get("standby") != 1 and valve is not None and valve > MIN_VALVE_OPEN
+
+
+def sensors_valid(data: dict[str, Any]) -> bool:
+    """Return whether the unit delivers every reading the control needs."""
+    return (
+        _number(data.get("source_inlet_temperature"), 0, 120) is not None
+        and _number(data.get("source_return_temperature"), 0, 120) is not None
+        and _number(data.get("cvv_return_temperature"), 0, 120) is not None
+        and _number(data.get("cvv_valve_position"), 0, 101) is not None
+        and not any(
+            data.get(key)
+            for key in ("dhi_sensor_failure", "dho_sensor_failure", "itc_hr_sensor_failure")
+        )
+    )

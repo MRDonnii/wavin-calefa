@@ -11,8 +11,9 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .auto_return import WavinCalefaAutoReturnManager
 from .auto_standby import WavinCalefaAutoStandbyManager
-from .const import AUTO_STANDBY_DATA, DOMAIN, REGISTER_STANDBY
+from .const import AUTO_RETURN_DATA, AUTO_STANDBY_DATA, DOMAIN, REGISTER_STANDBY
 from .coordinator import WavinCalefaCoordinator
 from .entity_helpers import (
     GROUP_DHW,
@@ -56,6 +57,9 @@ async def async_setup_entry(
         WavinCalefaRoomScheduleSwitch(coordinator, entry),
         WavinCalefaRoomTemporaryModeSwitch(coordinator, entry),
         WavinCalefaReturnLimiterPrioritySwitch(coordinator, entry),
+        WavinCalefaAutoReturnSwitch(
+            hass.data[AUTO_RETURN_DATA][entry.entry_id], coordinator, entry
+        ),
     ]
     auto_standby: WavinCalefaAutoStandbyManager | None = hass.data.get(
         AUTO_STANDBY_DATA, {}
@@ -396,3 +400,48 @@ class WavinCalefaAutoStandbyEnabledSwitch(RestoreEntity, SwitchEntity):
         self._auto_standby.runtime_enabled = False
         self.async_write_ha_state()
         await self._auto_standby._async_evaluate()  # noqa: SLF001
+
+
+class WavinCalefaAutoReturnSwitch(SwitchEntity):
+    """Let the integration follow the cooling and set the return limit."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+    _attr_icon = "mdi:thermometer-auto"
+
+    def __init__(
+        self,
+        auto_return: WavinCalefaAutoReturnManager,
+        coordinator: WavinCalefaCoordinator,
+        entry: ConfigEntry,
+    ) -> None:
+        """Initialize the switch."""
+        self._auto_return = auto_return
+        self._attr_unique_id = f"{entry.entry_id}_auto_return_enabled"
+        _set_presentation(
+            self,
+            coordinator,
+            entry,
+            GROUP_HEATING,
+            "Automatisk returgrænse",
+            "Automatic return limit",
+        )
+
+    async def async_added_to_hass(self) -> None:
+        """Follow the manager, which can turn itself off."""
+        self.async_on_remove(
+            self._auto_return.async_add_listener(self.async_write_ha_state)
+        )
+
+    @property
+    def is_on(self) -> bool:
+        """Return whether the return limit is controlled automatically."""
+        return self._auto_return.enabled
+
+    async def async_turn_on(self, **kwargs: object) -> None:
+        """Start controlling the limit."""
+        await self._auto_return.async_set_enabled(True)
+
+    async def async_turn_off(self, **kwargs: object) -> None:
+        """Stop, and put the user's own limit back."""
+        await self._auto_return.async_set_enabled(False)

@@ -26,8 +26,10 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .auto_return import WavinCalefaAutoReturnManager
 from .auto_standby import WavinCalefaAutoStandbyManager
 from .const import (
+    AUTO_RETURN_DATA,
     AUTO_STANDBY_DATA,
     CONF_LANGUAGE,
     DEFAULT_LANGUAGE,
@@ -1008,6 +1010,13 @@ async def async_setup_entry(
         entities.append(
             WavinCalefaAutoStandbyStatusSensor(auto_standby, coordinator, entry)
         )
+    auto_return: WavinCalefaAutoReturnManager = hass.data[AUTO_RETURN_DATA][
+        entry.entry_id
+    ]
+    entities.append(WavinCalefaAutoReturnStatusSensor(auto_return, coordinator, entry))
+    entities.append(WavinCalefaCalculatedLimitSensor(auto_return, coordinator, entry))
+    if auto_return.meter_configured:
+        entities.append(WavinCalefaMeteredCoolingSensor(auto_return, coordinator, entry))
     async_add_entities(entities)
 
 
@@ -1181,3 +1190,84 @@ class WavinCalefaAutoStandbyStatusSensor(SensorEntity):
             "pump_circulating": self._auto_standby.pump_circulating,
             "missing_sources": list(getattr(self._auto_standby._demand, "missing_sources", []) or []),
         }
+
+
+class WavinCalefaAutoReturnSensor(SensorEntity):
+    """Base for the sensors of the automatic return limit."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+    _key = ""
+    _names = ("", "")
+
+    def __init__(
+        self,
+        auto_return: WavinCalefaAutoReturnManager,
+        coordinator: WavinCalefaCoordinator,
+        entry: ConfigEntry,
+    ) -> None:
+        """Initialize the sensor."""
+        self._auto_return = auto_return
+        self._danish = _selected_language(coordinator.hass, entry) == LANGUAGE_DA
+        self._attr_unique_id = f"{entry.entry_id}_{self._key}"
+        self._attr_name = self._names[0 if self._danish else 1]
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name=entry.title,
+        )
+
+    async def async_added_to_hass(self) -> None:
+        """Follow the manager."""
+        self.async_on_remove(
+            self._auto_return.async_add_listener(self.async_write_ha_state)
+        )
+
+
+class WavinCalefaAutoReturnStatusSensor(WavinCalefaAutoReturnSensor):
+    """What the automatic return limit is doing, and why."""
+
+    _attr_icon = "mdi:thermometer-auto"
+    _key = "auto_return_status"
+    _names = ("Automatisk returgrænse status", "Automatic return limit status")
+
+    @property
+    def native_value(self) -> str:
+        """Return the current status text."""
+        return self._auto_return.status_text(self._danish)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return the numbers behind the decision."""
+        return self._auto_return.attributes(self._danish)
+
+
+class WavinCalefaCalculatedLimitSensor(WavinCalefaAutoReturnSensor):
+    """The return limit that fits the wanted cooling right now."""
+
+    _attr_icon = "mdi:thermometer-chevron-down"
+    _attr_device_class = SensorDeviceClass.TEMPERATURE
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _key = "auto_return_calculated_limit"
+    _names = ("Beregnet returgrænse", "Calculated return limit")
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the calculated limit, also while switched off."""
+        return self._auto_return.ideal_limit
+
+
+class WavinCalefaMeteredCoolingSensor(WavinCalefaAutoReturnSensor):
+    """Cooling over the last day, calculated from the meter's counters."""
+
+    _attr_icon = "mdi:thermometer-minus"
+    _attr_native_unit_of_measurement = UnitOfTemperature.KELVIN
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_suggested_display_precision = 1
+    _key = "auto_return_metered_cooling"
+    _names = ("Målt afkøling seneste døgn", "Metered cooling last day")
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the metered cooling."""
+        return self._auto_return.recent_cooling()

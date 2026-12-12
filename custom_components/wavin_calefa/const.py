@@ -86,3 +86,17 @@ DEFAULT_AUTO_STANDBY_DELAY_MINUTES = 15
 # fault, so a healthy but slow stop is not presented as an installation fault.
 AUTO_STANDBY_PUMPSTOP_RETRY_COUNT = 15
 AUTO_STANDBY_PUMPSTOP_RETRY_DELAY_SECONDS = 20
+
+# Optional automatic return limit (auto_return.py). It is switched on and off,
+# and given its wanted cooling, with entities; only the meter and the range the
+# limit must stay within are options.
+AUTO_RETURN_DATA = f"{DOMAIN}_auto_return"
+REGISTER_RETURN_LIMIT = 7716
+RETURN_LIMITER_MODE_MAXIMUM = 2
+CONF_RETURN_ENERGY_ENTITY = "auto_return_energy_entity"
+CONF_RETURN_VOLUME_ENTITY = "auto_return_volume_entity"
+CONF_RETURN_LIMIT_MIN = "auto_return_limit_min"
+CONF_RETURN_LIMIT_MAX = "auto_return_limit_max"
+DEFAULT_RETURN_LIMIT_MIN = 35
+DEFAULT_RETURN_LIMIT_MAX = 46
+DEFAULT_MIN_COOLING = 25.0

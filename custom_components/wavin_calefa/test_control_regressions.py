@@ -1,10 +1,12 @@
 """Standalone control regression tests: python3 <this file>. No live writes."""
 import ast
 import asyncio
+import importlib.util
 import json
 import logging
 from pathlib import Path
 import runpy
+import sys
 import unittest
 from unittest.mock import AsyncMock
 from types import SimpleNamespace
@@ -482,6 +484,232 @@ class DeviceLinking(unittest.TestCase):
             if isinstance(node, ast.keyword) and node.arg == 'via_device'
         ]
         self.assertEqual(offenders, [])
+
+
+# -- automatic return limit ------------------------------------------------
+def load_module(filename):
+    spec = importlib.util.spec_from_file_location(Path(filename).stem, ROOT / filename)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+RC = load_module('return_control.py')
+
+
+def unit(**changes):
+    """One reading of a unit that is heating normally."""
+    return {'source_inlet_temperature': 70.0, 'source_return_temperature': 41.4,
+            'cvv_return_temperature': 40.0, 'cvv_valve_position': 40, 'standby': 0,
+            'domestic_cold_water_flow': 0, 'return_limiter_mode': 2,
+            'return_limiter_max_temperature': 40.0, **changes}
+
+
+def follow(calc, start, hours, limit=40.0, target=25.0, **changes):
+    now = start
+    while now < start + hours * 3600:
+        now += 30
+        calc.observe(now, unit(**changes), limit, target)
+    return now
+
+
+class ReturnLimit(unittest.TestCase):
+    def test_limit_follows_the_supply(self):
+        hot, cold = RC.ReturnLimitCalculator(), RC.ReturnLimitCalculator()
+        follow(hot, 0, 3)
+        follow(cold, 0, 3, source_inlet_temperature=64.0)
+        self.assertAlmostEqual(hot.ideal(25, 35, 46), 43.6, places=1)
+        self.assertAlmostEqual(cold.ideal(25, 35, 46), 37.6, places=1)
+
+    def test_raises_only_when_heat_is_held_back(self):
+        calc = RC.ReturnLimitCalculator()
+        now = follow(calc, 0, 2, cvv_return_temperature=33.0, source_return_temperature=34.4)
+        self.assertIsNone(calc.next_limit(now, 40, 25, 35, 46))
+        now = follow(calc, now, 0.2)
+        self.assertEqual(calc.next_limit(now, 40, 25, 35, 46), 41)
+
+    def test_one_degree_at_a_time_and_not_too_often(self):
+        calc = RC.ReturnLimitCalculator()
+        now = follow(calc, 0, 2)
+        calc.changed_at = now - 1800
+        self.assertIsNone(calc.next_limit(now, 40, 25, 35, 46))
+        calc.changed_at = now - 3600
+        self.assertEqual(calc.next_limit(now, 40, 25, 35, 46), 41)
+        self.assertEqual(calc.next_limit(now, 46, 25, 35, 46), 45)
+
+    def test_no_flapping_around_the_ideal_limit(self):
+        calc = RC.ReturnLimitCalculator()
+        now = follow(calc, 0, 3)  # ideal 43.6
+        self.assertIsNone(calc.next_limit(now, 43, 25, 35, 46))
+        self.assertIsNone(calc.next_limit(now, 44, 25, 35, 46))
+
+    def test_hot_water_and_standstill_do_not_count(self):
+        calc = RC.ReturnLimitCalculator()
+        now = follow(calc, 0, 2)
+        supply, offset = calc.supply, calc.offset
+        now = follow(calc, now, 0.3, source_inlet_temperature=50.0,
+                     source_return_temperature=20.0, domestic_cold_water_flow=600)
+        now = follow(calc, now, 0.3, source_inlet_temperature=45.0, cvv_valve_position=0)
+        self.assertEqual((calc.supply, calc.offset), (supply, offset))
+        now = follow(calc, now, 1, cvv_valve_position=0)
+        self.assertFalse(calc.ready(now))
+
+    def test_meter_correction_tightens_and_is_bounded(self):
+        calc = RC.ReturnLimitCalculator()
+        energy, volume, now = 1000.0, 100.0, 0.0
+        for _ in range(24 * 10):
+            now = follow(calc, now, 1)
+            energy += 5
+            volume += 5 / 20 / RC.WATER_KWH_PER_M3_K  # metered cooling 20
+            calc.add_meter(now, 2030, energy, volume)
+        self.assertAlmostEqual(calc.recent_cooling(now), 20, places=1)
+        self.assertAlmostEqual(calc.year_cooling(), 20, places=1)
+        self.assertEqual(calc.correction, -3.0)
+
+    def test_single_meter_glitch_is_ignored(self):
+        calc = RC.ReturnLimitCalculator()
+        for hour in range(30):
+            calc.add_meter(hour * 3600, 2030, 1000 + 5 * hour, 100 + 0.2 * hour)
+        rows, year = list(calc.meter), dict(calc.year)
+        calc.add_meter(29.5 * 3600, 2030, 3, 1)
+        calc.add_meter(29.6 * 3600, 2030, 99999, 101)
+        self.assertEqual((calc.meter, calc.year), (rows, year))
+        for minute in range(0, 120, 10):  # a new meter stays different
+            calc.add_meter(31 * 3600 + minute * 60, 2030, 3, 1)
+        self.assertEqual(calc.meter[-1][1], 3)
+        self.assertEqual(calc.year['energy'], 3)
+
+    def test_survives_damaged_storage(self):
+        for saved in (None, 5, {'meter': [[1]], 'offset': 'x', 'year': {'year': 1}}):
+            calc = RC.ReturnLimitCalculator.from_dict(saved)
+            self.assertEqual((calc.meter, calc.offset), ([], RC.OFFSET_DEFAULT))
+        calc = RC.ReturnLimitCalculator()
+        calc.add_meter(10, 2030, 5, 5)
+        self.assertEqual(
+            RC.ReturnLimitCalculator.from_dict(json.loads(json.dumps(calc.as_dict()))), calc)
+
+
+class FakeError(Exception):
+    pass
+
+
+AutoReturn = load_class('auto_return.py', 'WavinCalefaAutoReturnManager')
+
+
+class ReturnLimitManager(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        MemoryStore.values = {}
+        self.now = 1e9
+        tree = ast.parse((ROOT / 'auto_return.py').read_text())
+        tree.body = [node for node in tree.body if isinstance(node, (ast.Assign, ast.AnnAssign))]
+        env = AutoReturn.__init__.__globals__
+        env.update(logging=logging, __name__='auto_return')
+        exec(compile(tree, 'auto_return.py', 'exec'), env)
+        env.update(vars(RC))
+        env.update(
+            time=SimpleNamespace(time=lambda: self.now), store_key=lambda entry: entry,
+            WavinCalefaError=FakeError, HomeAssistantError=FakeError,
+            dt_util=SimpleNamespace(now=lambda: SimpleNamespace(year=2030)))
+        self.data = unit()
+        self.fail = False
+        self.writes = []
+
+        async def write(address, raw):
+            if self.fail:
+                raise FakeError('offline')
+            self.assertEqual(address, 7716)
+            self.writes.append(raw / 100)
+            self.data['return_limiter_max_temperature'] = raw / 100
+
+        self.coordinator = SimpleNamespace(
+            data=self.data, last_update_success=True, async_write_holding_register=write,
+            async_add_listener=lambda update: lambda: None)
+        self.manager = self.make()
+
+    def make(self):
+        return AutoReturn(
+            SimpleNamespace(states=SimpleNamespace(get=lambda entity: None)),
+            SimpleNamespace(entry_id='x', options={}), self.coordinator)
+
+    async def run_hours(self, hours, **changes):
+        self.data.update(changes)
+        for _ in range(int(hours * 120)):
+            self.now += 30
+            await self.manager.async_evaluate()
+
+    async def test_off_by_default_and_never_writes(self):
+        await self.run_hours(5)
+        self.assertFalse(self.manager.enabled)
+        self.assertEqual(self.writes, [])
+
+    async def test_raises_gradually_and_restores_when_switched_off(self):
+        await self.manager.async_set_enabled(True)
+        await self.run_hours(6, cvv_return_temperature=43.0, source_return_temperature=44.4)
+        self.assertEqual(self.writes, [41, 42, 43])
+        self.assertEqual(self.manager.status, 'steady')
+        await self.manager.async_set_enabled(False)
+        self.assertEqual(self.writes[-1], 40)
+
+    async def test_manual_change_wins(self):
+        await self.manager.async_set_enabled(True)
+        await self.run_hours(1)
+        self.writes.clear()
+        await self.run_hours(3, return_limiter_max_temperature=38.0)
+        self.assertEqual((self.manager.enabled, self.manager.status), (False, 'manual'))
+        await self.manager.async_set_enabled(False)
+        self.assertEqual(self.writes, [])
+
+    async def test_one_stale_reading_is_not_a_manual_change(self):
+        await self.manager.async_set_enabled(True)
+        await self.run_hours(1)
+        current = self.data['return_limiter_max_temperature']
+        self.assertEqual(current, 41)
+        await self.run_hours(1 / 120, return_limiter_max_temperature=40.0)
+        await self.run_hours(1 / 60, return_limiter_max_temperature=41.0)
+        self.assertTrue(self.manager.enabled)
+
+    async def test_restart_continues_and_remembers_the_own_limit(self):
+        await self.manager.async_set_enabled(True)
+        await self.run_hours(1)
+        await self.manager.async_unload()
+        self.assertEqual(self.data['return_limiter_max_temperature'], 41)
+        self.manager = self.make()
+        await self.manager.async_load()
+        self.assertTrue(self.manager.enabled)
+        await self.run_hours(0.1)
+        self.assertTrue(self.manager.enabled)
+        await self.manager.async_set_enabled(False)
+        self.assertEqual(self.data['return_limiter_max_temperature'], 40)
+
+    async def test_missing_sensors_restore_the_own_limit(self):
+        await self.manager.async_set_enabled(True)
+        await self.run_hours(1)
+        await self.run_hours(0.4, source_inlet_temperature=None)
+        self.assertEqual(self.data['return_limiter_max_temperature'], 41)
+        await self.run_hours(0.2)
+        self.assertEqual(self.manager.status, 'failsafe')
+        self.assertEqual(self.data['return_limiter_max_temperature'], 40)
+        await self.run_hours(2, source_inlet_temperature=70.0)
+        self.assertGreater(self.data['return_limiter_max_temperature'], 40)
+
+    async def test_failed_write_keeps_switch_on_and_retries_calmly(self):
+        await self.manager.async_set_enabled(True)
+        await self.run_hours(1)
+        self.fail = True
+        with self.assertRaises(FakeError):
+            await self.manager.async_set_enabled(False)
+        self.assertTrue(self.manager.enabled)
+        await self.run_hours(2)
+        self.assertEqual(self.manager.status, 'write_error')
+        self.fail = False
+        await self.run_hours(0.5)
+        self.assertEqual(self.data['return_limiter_max_temperature'], 42)
+
+    async def test_limiter_switched_off_is_reported(self):
+        await self.manager.async_set_enabled(True)
+        await self.run_hours(2, return_limiter_mode=0)
+        self.assertEqual((self.manager.status, self.writes), ('mode', []))
 
 
 if __name__ == '__main__':

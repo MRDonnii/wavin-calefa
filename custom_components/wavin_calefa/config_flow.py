@@ -23,6 +23,10 @@ from .const import (
     CONF_HOST,
     CONF_LANGUAGE,
     CONF_PORT,
+    CONF_RETURN_ENERGY_ENTITY,
+    CONF_RETURN_LIMIT_MAX,
+    CONF_RETURN_LIMIT_MIN,
+    CONF_RETURN_VOLUME_ENTITY,
     CONF_SCAN_INTERVAL,
     CONF_UNIT_ID,
     DEFAULT_AUTO_STANDBY_DELAY_MINUTES,
@@ -32,6 +36,8 @@ from .const import (
     DEFAULT_LANGUAGE,
     DEFAULT_NAME,
     DEFAULT_PORT,
+    DEFAULT_RETURN_LIMIT_MAX,
+    DEFAULT_RETURN_LIMIT_MIN,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_UNIT_ID,
     DOMAIN,
@@ -178,6 +184,38 @@ def _auto_standby_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
     )
 
 
+def _auto_return_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
+    """Build the schema for the optional automatic return limit."""
+    defaults = defaults or {}
+    fields: dict[Any, Any] = {}
+    for key, device_class in (
+        (CONF_RETURN_ENERGY_ENTITY, ["energy"]),
+        (CONF_RETURN_VOLUME_ENTITY, ["volume", "water", "gas"]),
+    ):
+        # A suggested value, unlike a default, can be cleared again.
+        fields[
+            vol.Optional(key, description={"suggested_value": defaults.get(key)})
+        ] = selector.EntitySelector(
+            selector.EntitySelectorConfig(domain="sensor", device_class=device_class)
+        )
+    for key, default in (
+        (CONF_RETURN_LIMIT_MIN, DEFAULT_RETURN_LIMIT_MIN),
+        (CONF_RETURN_LIMIT_MAX, DEFAULT_RETURN_LIMIT_MAX),
+    ):
+        fields[vol.Optional(key, default=defaults.get(key, default))] = (
+            selector.NumberSelector(
+                selector.NumberSelectorConfig(
+                    min=25,
+                    max=50,
+                    step=1,
+                    unit_of_measurement="°C",
+                    mode=selector.NumberSelectorMode.BOX,
+                )
+            )
+        )
+    return vol.Schema(fields)
+
+
 def _candidate_ports(requested_port: int) -> tuple[int, ...]:
     """Return ordered candidate ports to probe."""
     ports: list[int] = []
@@ -308,7 +346,14 @@ _AUTO_STANDBY_OPTION_KEYS = (
     CONF_AUTO_STANDBY_DELAY_MINUTES,
 )
 
-_OPTION_KEYS = _DEMAND_OPTION_KEYS + _AUTO_STANDBY_OPTION_KEYS
+_AUTO_RETURN_METER_KEYS = (CONF_RETURN_ENERGY_ENTITY, CONF_RETURN_VOLUME_ENTITY)
+
+_OPTION_KEYS = (
+    _DEMAND_OPTION_KEYS
+    + _AUTO_STANDBY_OPTION_KEYS
+    + _AUTO_RETURN_METER_KEYS
+    + (CONF_RETURN_LIMIT_MIN, CONF_RETURN_LIMIT_MAX)
+)
 
 
 def _auto_standby_missing_sources(values: dict[str, Any]) -> bool:
@@ -354,10 +399,22 @@ class WavinCalefaOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             if _auto_standby_missing_sources(user_input):
                 errors["base"] = "auto_standby_needs_demand_sources"
+            elif user_input.get(
+                CONF_RETURN_LIMIT_MIN, DEFAULT_RETURN_LIMIT_MIN
+            ) > user_input.get(CONF_RETURN_LIMIT_MAX, DEFAULT_RETURN_LIMIT_MAX):
+                errors["base"] = "auto_return_limits"
+            elif bool(user_input.get(CONF_RETURN_ENERGY_ENTITY)) != bool(
+                user_input.get(CONF_RETURN_VOLUME_ENTITY)
+            ):
+                errors["base"] = "auto_return_needs_both_meters"
 
             if not errors:
                 data = {**self._config_entry.data}
-                options = {**self._config_entry.options}
+                options = {
+                    key: value
+                    for key, value in self._config_entry.options.items()
+                    if key not in _AUTO_RETURN_METER_KEYS
+                }
                 for key, value in user_input.items():
                     if key in _OPTION_KEYS:
                         options[key] = value
@@ -387,6 +444,7 @@ class WavinCalefaOptionsFlow(config_entries.OptionsFlow):
             **_schema(defaults, include_port=True).schema,
             **_demand_schema(defaults).schema,
             **_auto_standby_schema(defaults).schema,
+            **_auto_return_schema(defaults).schema,
         }
         return self.async_show_form(
             step_id="init",

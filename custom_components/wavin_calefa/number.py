@@ -17,7 +17,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .auto_return import WavinCalefaAutoReturnManager
+from .const import AUTO_RETURN_DATA, DOMAIN
 from .coordinator import WavinCalefaCoordinator
 from .entity_helpers import (
     GROUP_DHW,
@@ -283,7 +284,12 @@ async def async_setup_entry(
         for description in NUMBERS
     )
     async_add_entities(
-        [WavinCalefaRoomTemporaryDurationNumber(coordinator, entry)]
+        [
+            WavinCalefaRoomTemporaryDurationNumber(coordinator, entry),
+            WavinCalefaWantedCoolingNumber(
+                hass.data[AUTO_RETURN_DATA][entry.entry_id], coordinator, entry
+            ),
+        ]
     )
 
 
@@ -389,3 +395,43 @@ class WavinCalefaRoomTemporaryDurationNumber(
                 7509: 1,
             }
         )
+
+
+class WavinCalefaWantedCoolingNumber(NumberEntity):
+    """The cooling the automatic return limit aims for."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+    _attr_icon = "mdi:thermometer-minus"
+    _attr_native_min_value = 10
+    _attr_native_max_value = 45
+    _attr_native_step = 0.5
+    _attr_native_unit_of_measurement = UnitOfTemperature.KELVIN
+    _attr_mode = NumberMode.BOX
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(
+        self,
+        auto_return: WavinCalefaAutoReturnManager,
+        coordinator: WavinCalefaCoordinator,
+        entry: ConfigEntry,
+    ) -> None:
+        """Initialize the control."""
+        self._auto_return = auto_return
+        self._attr_unique_id = f"{entry.entry_id}_auto_return_min_cooling"
+        self._attr_name = localized_name(
+            coordinator.hass, entry, "Ønsket afkøling", "Wanted cooling"
+        )
+        self._attr_device_info = control_device_info(
+            coordinator.hass, entry, GROUP_HEATING
+        )
+
+    @property
+    def native_value(self) -> float:
+        """Return the wanted cooling."""
+        return self._auto_return.min_cooling
+
+    async def async_set_native_value(self, value: float) -> None:
+        """Choose the wanted cooling."""
+        await self._auto_return.async_set_min_cooling(value)
+        self.async_write_ha_state()

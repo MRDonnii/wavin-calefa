@@ -93,6 +93,37 @@ This adds a few more entities under the Calefa device:
 | Automatic standby data valid (binary sensor, diagnostic) | On while the configured demand sources report usable data |
 | All rooms warm enough (binary sensor, diagnostic) | On while every configured room is warm enough to allow standby |
 
+## Optional: automatic return limit
+
+District heating companies often charge for poor cooling: the difference between the supply and return temperature at the meter. Calefa's own return limiter holds the radiator return below one fixed number. As the supply temperature varies, a fixed number is too strict on some days, so the house gets less heat than it could have had, and too loose on others.
+
+With this feature you choose the **cooling** you want, and the integration keeps the return limit where it belongs:
+
+- It follows the district heating supply, but only while the radiators are heating and no hot water is drawn.
+- It learns how much warmer the district heating return is than the radiator return.
+- If you choose your meter's total energy and total volume, it also compares with the cooling the meter really measured, hot water included, and corrects itself slowly (at most 3 °C).
+- It raises the limit only when the limiter actually holds heat back. It moves one degree at a time, up at most once an hour and down at most every half hour. On recorded winter data that is about two changes a day.
+
+It is **off by default** and only ever changes *Max return*. Return mode must be set to Maximum.
+
+**Your own limit is safe.** It is remembered when you turn the feature on and put back when you turn it off, when sensor readings are missing for half an hour, or when you remove the integration. If you change *Max return* by hand, the feature turns itself off and keeps your value. If Home Assistant stops, the unit carries on with the last limit, which is always inside the range you allow.
+
+### Setting it up
+
+1. Go to **Settings > Devices & services > Wavin Calefa > Configure**. Choose the meter's total energy and total volume if you have them, and the lowest and highest limit the feature may set (35 and 46 °C by default).
+2. Set **Wanted cooling** to what your heating company requires, plus a small margin.
+3. Turn on **Automatic return limit**.
+
+| Entity | Purpose |
+|---|---|
+| Automatic return limit (switch) | Turn the feature on or off |
+| Wanted cooling (number) | The cooling to aim for |
+| Automatic return limit status (sensor) | What it is doing and why; the numbers behind it are in the attributes |
+| Calculated return limit (sensor) | The limit that fits right now, also shown while the feature is off |
+| Metered cooling last day (sensor) | Only with a meter: volume-weighted cooling over at least a day |
+
+A higher wanted cooling gives a lower limit and less heat on cold days. Aim for what you are billed on, not for the highest number possible.
+
 ## Installation with HACS
 
 1. Open HACS and select **Integrations**.
