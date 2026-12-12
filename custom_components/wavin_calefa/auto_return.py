@@ -6,6 +6,7 @@ safely in owned_register.py.
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any
 
@@ -22,7 +23,13 @@ from .const import (
     REGISTER_RETURN_LIMIT,
 )
 from .owned_register import OwnedRegisterManager
-from .return_control import ReturnLimitCalculator, is_heating
+from .return_control import LONG_WINDOW, ReturnLimitCalculator, is_heating
+
+LOGGER = logging.getLogger(__name__)
+
+# Older meter readings are fetched from the statistics now and then.
+SEED_INTERVAL = 6 * 3600
+SEED_RETRY = 5 * 60
 
 ENERGY_TO_KWH = {"Wh": 0.001, "kWh": 1.0, "MWh": 1000.0, "GJ": 277.7778, "MJ": 0.2777778}
 VOLUME_TO_M3 = {"m³": 1.0, "m3": 1.0, "L": 0.001, "l": 0.001}
@@ -111,12 +118,18 @@ class WavinCalefaAutoReturnManager(OwnedRegisterManager):
         "limit_min": (DEFAULT_RETURN_LIMIT_MIN, 25, 50),
         "limit_max": (DEFAULT_RETURN_LIMIT_MAX, 25, 50),
         "max_correction": (3, 0, 5),
+        "quick_down": ("off", "on"),
+        # The supplier's requirement for the year; 0 turns the catching up off.
+        "year_requirement": (0, 0, 45),
+        "year_extra": (2, 0, 5),
     }
 
     def __init__(self, hass, entry, coordinator) -> None:
         """Initialize the manager."""
         super().__init__(hass, entry, coordinator)
         self.calculator = ReturnLimitCalculator()
+        self._seeded = False
+        self._seed_at = 0.0
         # Version 0.8.0 had the range as options.
         for key, option in (
             ("limit_min", CONF_RETURN_LIMIT_MIN), ("limit_max", CONF_RETURN_LIMIT_MAX)
@@ -145,6 +158,18 @@ class WavinCalefaAutoReturnManager(OwnedRegisterManager):
         return self.settings["min_cooling"]
 
     @property
+    def year_catch_up(self) -> float:
+        """Return how much tighter it runs because the year is behind."""
+        return self.calculator.catch_up(
+            self.settings["year_requirement"], self.settings["year_extra"]
+        )
+
+    @property
+    def target(self) -> float:
+        """Return the cooling it steers for right now."""
+        return self.min_cooling + self.year_catch_up
+
+    @property
     def limits(self) -> tuple[float, float]:
         """Return the lowest and highest limit the feature may set."""
         low, high = sorted((self.settings["limit_min"], self.settings["limit_max"]))
@@ -153,7 +178,7 @@ class WavinCalefaAutoReturnManager(OwnedRegisterManager):
     @property
     def ideal_limit(self) -> float | None:
         """Return the limit that fits right now, also while switched off."""
-        value = self.calculator.ideal(self.min_cooling, *self.limits)
+        value = self.calculator.ideal(self.target, *self.limits)
         return None if value is None else round(value, 1)
 
     @property
@@ -172,7 +197,7 @@ class WavinCalefaAutoReturnManager(OwnedRegisterManager):
     def attributes(self, danish: bool) -> dict[str, Any]:
         """Return the numbers behind the decision."""
         calc = self.calculator
-        year = calc.year_cooling()
+        year, long = calc.year_cooling(), calc.long_cooling()
         return {
             "description": self.status_description(danish),
             **self.settings,
@@ -188,6 +213,10 @@ class WavinCalefaAutoReturnManager(OwnedRegisterManager):
             "cooling_year": None if year is None else round(year, 1),
             "cooling_year_since": None if calc.year is None
             else dt_util.as_local(dt_util.utc_from_timestamp(calc.year["since"])).date().isoformat(),
+            "cooling_12_months": None if long is None else round(long, 1),
+            "cooling_12_months_days": round(calc.long_time() / 86400),
+            "year_catch_up": self.year_catch_up,
+            "target_cooling": self.target,
         }
 
     # -- control ----------------------------------------------------------
@@ -210,28 +239,80 @@ class WavinCalefaAutoReturnManager(OwnedRegisterManager):
         volume = self._read_total(CONF_RETURN_VOLUME_ENTITY, VOLUME_TO_M3)
         if energy is not None and volume is not None:
             self.calculator.add_meter(now, dt_util.now().year, energy, volume)
+            if now - self._seed_at >= (SEED_INTERVAL if self._seeded else SEED_RETRY):
+                self._seed_at = now
+                self.hass.async_create_task(self._async_seed(now))
         if valid:
-            self.calculator.observe(now, data, self.current, self.min_cooling)
+            self.calculator.observe(now, data, self.current, self.target)
         if not self.enabled:
             # Correct only for a limit this feature is responsible for.
             self.calculator.correction = 0.0
 
+    async def _async_seed(self, now: float) -> None:
+        """Fetch older readings of the two counters from the statistics."""
+        energy_id = self.entry.options.get(CONF_RETURN_ENERGY_ENTITY)
+        volume_id = self.entry.options.get(CONF_RETURN_VOLUME_ENTITY)
+        try:
+            # Imported here: the recorder is optional in Home Assistant.
+            from homeassistant.components.recorder import get_instance
+            from homeassistant.components.recorder.statistics import (
+                statistics_during_period,
+            )
+
+            found = await get_instance(self.hass).async_add_executor_job(
+                statistics_during_period,
+                self.hass,
+                dt_util.utc_from_timestamp(now - LONG_WINDOW - 2 * 86400),
+                None,
+                {energy_id, volume_id},
+                "day",
+                {"energy": "kWh", "volume": "m³"},
+                {"state"},
+            )
+        except Exception as err:  # noqa: BLE001 - the feature works without it
+            LOGGER.debug("No meter statistics: %s", err)
+            return
+
+        def column(entity_id: str) -> dict[float, float]:
+            result = {}
+            for row in found.get(entity_id) or []:
+                at, state = row.get("end"), row.get("state")
+                if hasattr(at, "timestamp"):
+                    at = at.timestamp()
+                if isinstance(at, (int, float)) and isinstance(state, (int, float)):
+                    result[at / 1000 if at > 1e11 else float(at)] = float(state)
+            return result
+
+        energy, volume = column(energy_id), column(volume_id)
+        local = dt_util.now()
+        self._seeded = self.calculator.seed(
+            now,
+            local.year,
+            dt_util.start_of_local_day(local.replace(month=1, day=1)).timestamp(),
+            [[at, energy[at], volume[at]] for at in sorted(energy) if at in volume],
+        ) or self._seeded
+        self._notify()
+
     async def _async_decide(self, now: float, data: dict[str, Any], value: float) -> None:
         low, high = self.limits
         calc = self.calculator
-        ideal = calc.ideal(self.min_cooling, low, high)
+        ideal = calc.ideal(self.target, low, high)
         if not calc.ready(now) or ideal is None:
             self.status = "learning" if is_heating(data) else "idle"
             return
         target = calc.next_limit(
-            now, value, self.min_cooling, low, high, self.settings["step"]
+            now, value, self.target, low, high, self.settings["step"],
+            self.settings["quick_down"] == "on",
         )
         if target is not None:
+            # Set first, so it is saved together with the change. Otherwise a
+            # restart just after could take the next step far too early.
+            previous, calc.changed_at = calc.changed_at, now
             if not await self._async_try_write(
                 now, target, "raised" if target > value else "lowered"
             ):
+                calc.changed_at = previous
                 return
-            calc.changed_at = now
             value = target
         if ideal >= value + 1 and calc.braking(now):
             self.status = "raising"

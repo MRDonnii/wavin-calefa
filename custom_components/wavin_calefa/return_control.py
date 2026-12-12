@@ -47,6 +47,16 @@ BRAKING_MARGIN = 1.0
 BRAKING_MEMORY = 60 * 60
 
 STEP = 1.0
+# Quick down: when the supply suddenly gets colder, do not wait for the slow
+# average. Judged on a 20 minute average, and only when the limit is far off.
+QUICK_TAU = 20 * 60
+QUICK_GAP = 3.0
+QUICK_STEP = 2.0
+QUICK_INTERVAL = 10 * 60
+# The yearly requirement is judged on up to twelve months of meter readings.
+LONG_WINDOW = 365 * 24 * 3600
+LONG_MIN_TIME = 120 * 24 * 3600
+YEAR_MARGIN = 0.5
 # How eagerly it follows: supply filter, and seconds between raising/lowering.
 TEMPOS = {
     "slow": (4 * 3600, 2 * 3600, 3600),
@@ -80,12 +90,14 @@ class ReturnLimitCalculator:
     supply: float | None = None
     supply_time: float = 0.0
     supply_at: float | None = None
+    supply_fast: float | None = None
     offset: float = OFFSET_DEFAULT
     correction: float = 0.0
     braking_at: float | None = None
     changed_at: float | None = None
     meter: list[list[float]] = field(default_factory=list)
     year: dict[str, float] | None = None
+    long: dict[str, float] | None = None
     last_at: float | None = None
     odd_since: float | None = None
     tempo: str = "normal"
@@ -106,6 +118,7 @@ class ReturnLimitCalculator:
             "changed_at": self.changed_at,
             "meter": self.meter,
             "year": self.year,
+            "long": self.long,
             "hours": self.hours,
         }
 
@@ -143,6 +156,12 @@ class ReturnLimitCalculator:
             for key in ("year", "since", "energy", "volume")
         ):
             result.year = dict(year)
+        long = saved.get("long")
+        if isinstance(long, dict) and all(
+            _number(long.get(key), 0, 1e12) is not None
+            for key in ("since", "energy", "volume")
+        ):
+            result.long = dict(long)
         return result
 
     # -- measurements -----------------------------------------------------
@@ -164,7 +183,7 @@ class ReturnLimitCalculator:
                 if now - self.odd_since < METER_GLITCH_TIME:
                     return
                 self.meter = []
-                self.year = None
+                self.year = self.long = None
             elif elapsed < METER_INTERVAL:
                 self.odd_since = None
                 return
@@ -176,6 +195,51 @@ class ReturnLimitCalculator:
             self.year = {
                 "year": year, "since": now, "energy": energy, "volume": volume
             }
+        if self.long is None:
+            self.long = {"since": now, "energy": energy, "volume": volume}
+
+    def seed(
+        self, now: float, year: int, year_start: float, rows: list[list[float]]
+    ) -> bool:
+        """Take in older readings of the counters, oldest first: [time, kWh, m3].
+
+        They come from the statistics, so the yearly averages also cover the
+        time before this was installed. Returns whether they could be used.
+        """
+        if not self.meter:
+            return False
+        _, energy, volume = self.meter[-1]
+        rows = [
+            row for row in rows
+            if row[0] < now and 0 < row[1] <= energy and 0 < row[2] <= volume
+        ]
+        # Another unit or another meter than the one read live would give
+        # nonsense, so the newest old reading has to be close to the live one.
+        if not rows or not (
+            (rows[-1][1] >= 0.5 * energy or energy - rows[-1][1] <= 100)
+            and (rows[-1][2] >= 0.5 * volume or volume - rows[-1][2] <= 5)
+        ):
+            return False
+        # A counter only goes up. Leave out readings that do not fit the rest.
+        good = [
+            row for index, row in enumerate(rows)
+            if sum(o[1] < row[1] or o[2] < row[2] for o in rows[index + 1:]) <= 2
+            and sum(o[1] > row[1] or o[2] > row[2] for o in rows[:index]) <= 2
+        ]
+        first = next((row for row in good if row[0] >= now - LONG_WINDOW), None)
+        if first is None:
+            return False
+        self.long = {"since": first[0], "energy": first[1], "volume": first[2]}
+        start = next((row for row in good if row[0] >= year_start), None)
+        if start is not None and (
+            self.year is None
+            or int(self.year["year"]) != year
+            or start[0] < self.year["since"]
+        ):
+            self.year = {
+                "year": year, "since": start[0], "energy": start[1], "volume": start[2]
+            }
+        return True
 
     @staticmethod
     def _cooling(energy: float, volume: float) -> float | None:
@@ -204,6 +268,33 @@ class ReturnLimitCalculator:
         if energy < METER_MIN_ENERGY:
             return None
         return self._cooling(energy, self.meter[-1][2] - self.year["volume"])
+
+    def long_time(self) -> float:
+        """Return how many seconds the long average covers."""
+        if self.long is None or not self.meter:
+            return 0.0
+        return max(0.0, self.meter[-1][0] - self.long["since"])
+
+    def long_cooling(self) -> float | None:
+        """Cooling over up to the last twelve months."""
+        if self.long is None or not self.meter:
+            return None
+        energy = self.meter[-1][1] - self.long["energy"]
+        if energy < METER_MIN_ENERGY:
+            return None
+        return self._cooling(energy, self.meter[-1][2] - self.long["volume"])
+
+    def catch_up(self, requirement: float, most: float) -> float:
+        """Return how much more cooling to ask for while the year is behind.
+
+        Only tightens, in half degrees, and never before there is enough
+        history to say how the year is going.
+        """
+        cooling = self.long_cooling()
+        if requirement <= 0 or cooling is None or self.long_time() < LONG_MIN_TIME:
+            return 0.0
+        missing = _clamp(requirement + YEAR_MARGIN - cooling, 0.0, max(0.0, most))
+        return math.floor(missing * 2 + 0.5) / 2
 
     def observe(
         self, now: float, data: dict[str, Any], limit: float, target: float
@@ -237,9 +328,13 @@ class ReturnLimitCalculator:
         if heating and not tapping:
             if supply is not None:
                 if self.supply is None or now - (self.supply_at or 0) > 3 * 3600:
-                    self.supply = supply
+                    self.supply = self.supply_fast = supply
                     self.supply_time = 0.0
                 else:
+                    fast = self.supply if self.supply_fast is None else self.supply_fast
+                    self.supply_fast = fast + (supply - fast) * (
+                        1 - math.exp(-elapsed / min(QUICK_TAU, max(self.supply_time, 60)))
+                    )
                     self.supply += (supply - self.supply) * (
                         1
                         - math.exp(
@@ -303,12 +398,20 @@ class ReturnLimitCalculator:
         )
 
     def next_limit(
-        self, now: float, limit: float, target: float, low: float, high: float, step: float = STEP
+        self,
+        now: float,
+        limit: float,
+        target: float,
+        low: float,
+        high: float,
+        step: float = STEP,
+        quick: bool = False,
     ) -> float | None:
         """Return a new limit, or None when it should be left alone.
 
         At most `step` degrees at a time, whole degrees, quicker down than up, and up only when the
-        limiter actually holds heat back.
+        limiter actually holds heat back. With `quick`, a limit that is far
+        too high after a sudden drop in the supply is lowered without waiting.
         """
         ideal = self.ideal(target, low, high)
         if ideal is None or not self.ready(now):
@@ -317,6 +420,12 @@ class ReturnLimitCalculator:
         since = math.inf if self.changed_at is None else now - self.changed_at
         if since < 0:
             since = math.inf
+        if quick and self.supply_fast is not None and since >= QUICK_INTERVAL:
+            fast = _clamp(
+                self.supply_fast - target - self.offset + self.correction, low, high
+            )
+            if fast <= limit - QUICK_GAP:
+                return max(low, limit - QUICK_STEP)
         if ideal <= limit - STEP and since >= lower_interval:
             return max(low, limit - min(step, math.floor(limit - ideal)))
         if ideal >= limit + STEP and since >= raise_interval and self.braking(now):

@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 
 from .auto_brake import WavinCalefaBrakeLearningManager
@@ -148,6 +149,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # itself, which would run before that apply happens and pick up the
     # old options.
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+
+    async def _async_save_on_stop(_event: Event) -> None:
+        # Nothing is unloaded at shutdown, so what was learned since the
+        # last regular save would be lost.
+        for manager in (auto_return, brake_learning):
+            await manager.async_save()
+
+    stop_listener = hass.bus.async_listen_once(
+        EVENT_HOMEASSISTANT_STOP, _async_save_on_stop
+    )
+
+    @callback
+    def _forget_stop_listener() -> None:
+        if not hass.is_stopping:
+            stop_listener()
+
+    entry.async_on_unload(_forget_stop_listener)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     # The platforms have now created the devices that need linking.

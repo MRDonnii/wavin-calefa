@@ -6,6 +6,7 @@ import time
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
@@ -70,6 +71,15 @@ async def async_setup_entry(
             "auto_return_enabled",
             "mdi:thermometer-auto",
             ("Automatisk returgrænse", "Automatic return limit"),
+        ),
+        WavinCalefaManagerSettingSwitch(
+            hass.data[AUTO_RETURN_DATA][entry.entry_id],
+            coordinator,
+            entry,
+            "quick_down",
+            "auto_return_quick_down",
+            "mdi:arrow-down-bold-circle-outline",
+            ("Hurtig ned ved for lille afkøling", "Quick down when the cooling is too low"),
         ),
         WavinCalefaOwnedRegisterSwitch(
             hass.data[BRAKE_LEARNING_DATA][entry.entry_id],
@@ -458,3 +468,45 @@ class WavinCalefaOwnedRegisterSwitch(SwitchEntity):
     async def async_turn_off(self, **kwargs: object) -> None:
         """Stop, and put the user's own value back."""
         await self._manager.async_set_enabled(False)
+
+
+class WavinCalefaManagerSettingSwitch(SwitchEntity):
+    """An on/off setting of the automatic return limit."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(
+        self,
+        manager: OwnedRegisterManager,
+        coordinator: WavinCalefaCoordinator,
+        entry: ConfigEntry,
+        setting: str,
+        key: str,
+        icon: str,
+        names: tuple[str, str],
+    ) -> None:
+        """Initialize the switch."""
+        self._manager = manager
+        self._setting = setting
+        self._attr_unique_id = f"{entry.entry_id}_{key}"
+        self._attr_icon = icon
+        _set_presentation(self, coordinator, entry, GROUP_HEATING, *names)
+
+    async def async_added_to_hass(self) -> None:
+        """Follow the manager."""
+        self.async_on_remove(self._manager.async_add_listener(self.async_write_ha_state))
+
+    @property
+    def is_on(self) -> bool:
+        """Return whether the setting is on."""
+        return self._manager.settings[self._setting] == "on"
+
+    async def async_turn_on(self, **kwargs: object) -> None:
+        """Turn the setting on."""
+        await self._manager.async_set(self._setting, "on")
+
+    async def async_turn_off(self, **kwargs: object) -> None:
+        """Turn the setting off."""
+        await self._manager.async_set(self._setting, "off")

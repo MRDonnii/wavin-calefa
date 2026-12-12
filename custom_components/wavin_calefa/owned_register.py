@@ -200,6 +200,11 @@ class OwnedRegisterManager:
         async with self._lock:
             await self._async_save()
 
+    async def async_save(self) -> None:
+        """Save now. Home Assistant does not unload anything when it stops."""
+        async with self._lock:
+            await self._async_save()
+
     async def _async_save(self) -> None:
         self._saved_at = time.time()
         await self._store.async_save(

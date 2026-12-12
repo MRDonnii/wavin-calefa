@@ -2,6 +2,31 @@
 
 All notable changes to Wavin Calefa are documented in this file.
 
+## [0.10.0] - 2026-12-12
+
+### Added
+
+- **Quick down** (switch, off by default): lowers the return limit without
+  waiting when the supply suddenly gets colder and the limit is far too high.
+- **Yearly cooling requirement** (off by default): while the last twelve
+  months of metered cooling are below your supplier's requirement, the wanted
+  cooling is raised, at most by the amount you choose.
+- Sensors *Metered cooling last 12 months* and *Cooling it steers for*.
+
+### Changed
+
+- *Metered cooling this year* and the new twelve month average read older
+  values from the meter's statistics, so they no longer start from the day
+  the feature was installed.
+- The brake learning starts a measurement over when the return limit moves
+  more than 2.5 °C from the measurement's average, instead of mixing the two.
+
+### Fixed
+
+- After a restart of Home Assistant the limit could be moved again much
+  sooner than the chosen tempo allows. The time of the latest change is now
+  saved together with the change, and everything is saved at shutdown.
+
 ## [0.9.0] - 2026-12-12
 
 ### Added

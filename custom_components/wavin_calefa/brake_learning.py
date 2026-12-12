@@ -37,6 +37,9 @@ EARLY_LOOK = 8 * 3600
 MIN_HELD_BACK = 5.0
 SAME_OUTDOOR = 3.0
 SAME_LIMIT = 2.0
+# A measurement starts over if the limit moves this far from its average.
+PERIOD_LIMIT_SPREAD = 2.5
+LIMIT_MOVED_SHOWN = 2 * 3600
 COOLING_SLACK = 0.3
 MIN_ENERGY = 30.0
 LOOK_AGAIN_AFTER = 21 * DAY
@@ -77,6 +80,7 @@ class BrakeLearner:
     average: float | None = None
     last_at: float | None = None
     heating: bool = False
+    limit_moved_at: float | None = None
 
     # -- persistence ------------------------------------------------------
     _SAVED = (
@@ -144,6 +148,13 @@ class BrakeLearner:
         self.settle_until = now + SETTLE_TIME
         self._restart_period()
 
+    def limit_moving(self, now: float) -> bool:
+        """Return whether a measurement was just started over for the limit."""
+        return (
+            self.limit_moved_at is not None
+            and 0 <= now - self.limit_moved_at < LIMIT_MOVED_SHOWN
+        )
+
     def swing_last_day(self) -> float | None:
         """Return how much the radiator return goes up and down (one sigma)."""
         seconds = sum(row[1] for row in self.hours)
@@ -202,6 +213,15 @@ class BrakeLearner:
             if meter is not None:
                 self.period.update(energy=meter[1], volume=meter[2])
         period = self.period
+        if (
+            period["heat"] > 3600
+            and abs(limit - period["limit"] / period["heat"]) > PERIOD_LIMIT_SPREAD
+        ):
+            # The automatic return limit is still finding its level. What was
+            # measured before and after cannot be put together.
+            self.limit_moved_at = now
+            self._restart_period()
+            return
         period["heat"] += elapsed
         period["swing"] += squared
         period["over"] += max(0.0, radiator - limit) * elapsed

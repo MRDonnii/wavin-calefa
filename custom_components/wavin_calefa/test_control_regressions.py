@@ -616,6 +616,67 @@ class ReturnLimit(unittest.TestCase):
 class FakeError(Exception):
     pass
 
+    def test_quick_down_after_a_sudden_drop_in_supply(self):
+        slow, quick = RC.ReturnLimitCalculator(), RC.ReturnLimitCalculator()
+        for calc in slow, quick:
+            now = follow(calc, 0, 3, limit=43.0, cvv_return_temperature=43.0,
+                         source_return_temperature=44.4)
+            calc.changed_at = now - 7200
+            self.assertIsNone(calc.next_limit(now, 43, 25, 35, 46, quick=True))
+            later = follow(calc, now, 0.25, limit=43.0, source_inlet_temperature=60.0,
+                           cvv_return_temperature=43.0, source_return_temperature=44.4)
+        self.assertIsNone(slow.next_limit(later, 43, 25, 35, 46))
+        self.assertEqual(quick.next_limit(later, 43, 25, 35, 46, quick=True), 41)
+        quick.changed_at = later - 300  # not again within ten minutes
+        self.assertIsNone(quick.next_limit(later, 41, 25, 35, 46, quick=True))
+        # A small drop is left to the calm control.
+        calm = RC.ReturnLimitCalculator()
+        now = follow(calm, 0, 3, limit=43.0)
+        now = follow(calm, now, 1, limit=43.0, source_inlet_temperature=68.0)
+        calm.changed_at = now - 1200
+        self.assertIsNone(calm.next_limit(now, 43, 25, 35, 46, quick=True))
+
+    def history(self, days, cooling, energy=5000.0, volume=300.0, per_day=40.0):
+        """Daily readings up to `energy`/`volume`, oldest first."""
+        rows = []
+        for day in range(days, 0, -1):
+            used = per_day * day
+            rows.append([1e9 - day * 86400, energy - used,
+                         volume - used / cooling / RC.WATER_KWH_PER_M3_K])
+        return rows
+
+    def test_old_meter_readings_give_the_yearly_averages(self):
+        calc = RC.ReturnLimitCalculator()
+        self.assertFalse(calc.seed(1e9, 2030, 0, self.history(100, 22)))  # no live reading yet
+        calc.add_meter(1e9, 2030, 5000.0, 300.0)
+        rows = self.history(200, 22)
+        rows[50][1] = 3.0  # one reading that cannot be right
+        self.assertTrue(calc.seed(1e9, 2030, 1e9 - 90 * 86400, rows))
+        self.assertAlmostEqual(calc.long_cooling(), 22, places=1)
+        self.assertAlmostEqual(calc.long_time() / 86400, 200, places=0)
+        self.assertAlmostEqual(calc.year_cooling(), 22, places=1)
+        self.assertAlmostEqual(calc.year['since'], 1e9 - 90 * 86400)
+        self.assertEqual(RC.ReturnLimitCalculator.from_dict(calc.as_dict()).long, calc.long)
+        # Readings in another unit, or from another meter, are not used.
+        other = RC.ReturnLimitCalculator()
+        other.add_meter(1e9, 2030, 5000.0, 300.0)
+        self.assertFalse(other.seed(1e9, 2030, 0, [[row[0], row[1] / 1000, row[2]] for row in rows]))
+        self.assertFalse(other.seed(1e9, 2030, 0, [[row[0], row[1] * 1000, row[2]] for row in rows]))
+        self.assertIsNone(other.long_cooling())
+
+    def test_catches_up_only_when_the_year_is_behind_and_known(self):
+        calc = RC.ReturnLimitCalculator()
+        calc.add_meter(1e9, 2030, 5000.0, 300.0)
+        calc.seed(1e9, 2030, 0, self.history(200, 22))
+        self.assertEqual(calc.catch_up(25, 2), 2.0)      # 3.5 missing, at most 2
+        self.assertEqual(calc.catch_up(22.5, 5), 1.0)
+        self.assertEqual(calc.catch_up(20, 2), 0.0)      # ahead: never loosens
+        self.assertEqual(calc.catch_up(0, 2), 0.0)       # switched off
+        short = RC.ReturnLimitCalculator()
+        short.add_meter(1e9, 2030, 5000.0, 300.0)
+        short.seed(1e9, 2030, 0, self.history(60, 22))
+        self.assertEqual(short.catch_up(25, 2), 0.0)     # too little history
+
 
 def load_managers():
     """The shared base and both managers, with fakes for Home Assistant."""
@@ -707,6 +768,34 @@ class ReturnLimitManager(unittest.IsolatedAsyncioTestCase):
         await self.run_hours(1 / 120, return_limiter_max_temperature=40.0)
         await self.run_hours(1 / 60, return_limiter_max_temperature=41.0)
         self.assertTrue(self.manager.enabled)
+
+    async def test_step_time_is_saved_with_the_change(self):
+        """Home Assistant can stop without unloading, right after a change."""
+        await self.manager.async_set_enabled(True)
+        await self.run_hours(1.4, cvv_return_temperature=45.0, source_return_temperature=46.4)
+        self.assertEqual(self.writes, [41, 42])
+        self.manager = self.make()  # no unload: only what was saved survives
+        await self.manager.async_load()
+        await self.run_hours(0.6)
+        self.assertEqual(self.writes, [41, 42])
+        await self.run_hours(0.5)
+        self.assertEqual(self.writes, [41, 42, 43])
+
+    async def test_quick_down_and_yearly_requirement_are_off_by_default(self):
+        self.assertEqual(self.manager.settings['quick_down'], 'off')
+        self.assertEqual(self.manager.settings['year_requirement'], 0)
+        self.assertEqual(self.manager.target, self.manager.min_cooling)
+        calc = self.manager.calculator
+        calc.add_meter(self.now, 2030, 5000.0, 300.0)
+        calc.seed(self.now, 2030, 0, [
+            [self.now - day * 86400, 5000.0 - 40.0 * day, 300.0 - 40.0 * day / 22 / 1.15]
+            for day in range(200, 0, -1)])
+        await self.manager.async_set('year_requirement', 25)
+        self.assertEqual(self.manager.target, self.manager.min_cooling + 2)
+        await self.manager.async_set('year_extra', 0.5)
+        self.assertEqual(self.manager.target, self.manager.min_cooling + 0.5)
+        with self.assertRaises(FakeError):
+            await self.manager.async_set('quick_down', 'maybe')
 
     async def test_restart_continues_and_remembers_the_own_limit(self):
         await self.manager.async_set_enabled(True)
@@ -818,6 +907,23 @@ class BrakeLearning(unittest.TestCase):
             if learner.wanted != before:
                 learner.applied(now)
         return now
+
+    def test_measurement_starts_over_when_the_limit_moves(self):
+        learner = BL.BrakeLearner()
+        learner.start(2.0)
+        now = 0.0
+        for limit in (40.0, 40.0, 41.0, 44.0):
+            for _ in range(240):
+                now += 60
+                learner.observe(now, unit(cvv_return_temperature=40 + (now // 60) % 2,
+                                          outdoor_temperature=2.0), limit, None, True)
+            if limit == 41.0:
+                started = learner.period['start']
+                self.assertFalse(learner.limit_moving(now))
+        self.assertTrue(learner.limit_moving(learner.limit_moved_at + 3600))
+        self.assertFalse(learner.limit_moving(now + 86400))
+        self.assertGreater(learner.period['start'], started)
+        self.assertAlmostEqual(learner.period['limit'] / learner.period['heat'], 44.0)
 
     def test_finds_the_best_strength_and_stops(self):
         learner = BL.BrakeLearner()

@@ -52,6 +52,11 @@ STATUS_TEXT: dict[str, tuple[str, str, str, str]] = {
         "Styrken er lige ændret. Der måles først, når huset har vænnet sig til den.",
         "The strength was just changed. Measuring starts when the house has settled.",
     ),
+    "limit_moving": (
+        "Venter på returgrænsen", "Waiting for the return limit",
+        "Returgrænsen har flyttet sig meget, så målingen er startet forfra.",
+        "The return limit moved a lot, so the measurement has started over.",
+    ),
     "idle": (
         "Venter på varme", "Waiting for heating",
         "Der løber ikke varme til radiatorerne, så der er intet at måle.",
@@ -131,7 +136,7 @@ class WavinCalefaBrakeLearningManager(OwnedRegisterManager):
         self.learner.reset()
 
     def _learning_settings(self) -> LearningSettings:
-        return LearningSettings(**self.settings, target_cooling=self._auto_return.min_cooling)
+        return LearningSettings(**self.settings, target_cooling=self._auto_return.target)
 
     # -- user actions -----------------------------------------------------
     async def async_reset(self) -> None:
@@ -228,5 +233,7 @@ class WavinCalefaBrakeLearningManager(OwnedRegisterManager):
             self.status = "idle"
         elif learner.phase in ("baseline", "trial") and now < learner.settle_until:
             self.status = "settling"
+        elif learner.phase in ("baseline", "trial") and learner.limit_moving(now):
+            self.status = "limit_moving"
         else:
             self.status = learner.phase

@@ -122,10 +122,15 @@ It is **off by default** and only ever changes *Max return*. Return mode must be
 | Return limit tempo (select) | Slow, Normal or Fast: how eagerly it follows |
 | Return limit largest step (number) | 1 to 3 °C per change |
 | Largest correction from the meter (number) | 0 to 5 °C; 0 turns the correction off |
+| Quick down when the cooling is too low (switch) | Off by default. When the supply suddenly gets colder and the limit is 3 °C or more too high, it is lowered 2 °C every ten minutes instead of waiting for the calm control |
+| Yearly cooling requirement (number) | Only with a meter. Your supplier's requirement for the year; 0 (default) turns it off. While the last twelve months are below it, the wanted cooling is raised |
+| Largest tightening for the yearly requirement (number) | 0 to 5 °C, 2 by default: the most the yearly requirement may add to the wanted cooling |
+| Cooling it steers for (sensor) | The wanted cooling plus what the yearly requirement adds right now |
 | Automatic return limit status (sensor) | What it is doing and why; the numbers behind it are in the attributes |
 | Calculated return limit (sensor) | The limit that fits right now, also shown while the feature is off |
 | Metered cooling last day (sensor) | Only with a meter: volume-weighted cooling over at least a day |
-| Metered cooling this year (sensor) | Only with a meter: the average since 1 January, or since the feature was installed |
+| Metered cooling this year (sensor) | Only with a meter: the average since 1 January, or as far back as the meter's statistics go |
+| Metered cooling last 12 months (sensor) | Only with a meter: the average over up to twelve months, also from the meter's statistics. This is what the yearly requirement is judged on |
 | Return limit holds heat back (binary sensor) | On while the radiator return is at or above the limit |
 | Heat held back last day (sensor) | Share of the heating time the limiter was holding back |
 | Latest return limit change (sensor) | For example *40 → 41 °C*, with the time, the reason and the last 30 changes in the attributes |
@@ -133,6 +138,9 @@ It is **off by default** and only ever changes *Max return*. Return mode must be
 | Your own return limit (sensor) | The limit that is put back when the feature is turned off |
 | District heating supply average (sensor) | The supply temperature used in the calculation |
 | Difference between the two returns, Correction from the meter (sensors, diagnostic) | The other parts of the calculation |
+
+The yearly requirement only ever tightens, and only when at least four months of meter history are known. Summer usually
+pulls the year down, so judging on twelve months lets the winter make up for it instead of finding out in the autumn.
 
 A higher wanted cooling gives a lower limit and less heat on cold days. Aim for what you are billed on, not for the highest number possible.
 

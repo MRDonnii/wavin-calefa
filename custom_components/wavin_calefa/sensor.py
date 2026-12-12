@@ -1388,6 +1388,21 @@ AUTO_RETURN_VALUES = (
         needs_meter=True,
         value=lambda manager: manager.calculator.year_cooling(),
     ),
+    WavinCalefaAutoReturnValueDescription(
+        key="auto_return_long_cooling",
+        names=("Målt afkøling seneste 12 måneder", "Metered cooling last 12 months"),
+        icon="mdi:calendar-sync",
+        native_unit_of_measurement=UnitOfTemperature.KELVIN,
+        needs_meter=True,
+        value=lambda manager: manager.calculator.long_cooling(),
+    ),
+    WavinCalefaAutoReturnValueDescription(
+        key="auto_return_target",
+        names=("Afkøling der styres efter", "Cooling it steers for"),
+        icon="mdi:target",
+        native_unit_of_measurement=UnitOfTemperature.KELVIN,
+        value=lambda manager: manager.target,
+    ),
 )
 
 
@@ -1417,13 +1432,16 @@ class WavinCalefaAutoReturnValueSensor(WavinCalefaAutoReturnSensor):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
-        """Tell when the yearly average started."""
-        if self._key != "auto_return_year_cooling":
+        """Tell when the yearly averages started."""
+        name = {
+            "auto_return_year_cooling": "year",
+            "auto_return_long_cooling": "long",
+        }.get(self._key)
+        # The learning's sensors share this class and have no calculator.
+        start = getattr(self._auto_return.calculator, name) if name else None
+        if start is None:
             return None
-        year = self._auto_return.calculator.year
-        if year is None:
-            return None
-        return {"since": datetime.fromtimestamp(year["since"], timezone.utc).isoformat()}
+        return {"since": datetime.fromtimestamp(start["since"], timezone.utc).isoformat()}
 
 
 class WavinCalefaBrakeLearningStatusSensor(WavinCalefaAutoReturnStatusSensor):
