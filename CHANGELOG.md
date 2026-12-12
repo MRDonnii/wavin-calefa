@@ -2,6 +2,12 @@
 
 All notable changes to Wavin Calefa are documented in this file.
 
+## [0.10.1] - 2026-12-12
+
+### Fixed
+
+- The manifest now declares that the meter history comes from the recorder.
+
 ## [0.10.0] - 2026-12-12
 
 ### Added

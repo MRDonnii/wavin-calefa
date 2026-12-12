@@ -1,6 +1,9 @@
 {
   "domain": "wavin_calefa",
   "name": "Wavin Calefa",
+  "after_dependencies": [
+    "recorder"
+  ],
   "codeowners": [
     "@MRDonnii"
   ],
@@ -9,5 +12,5 @@
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/MRDonnii/wavin-calefa/issues",
   "requirements": [],
-  "version": "0.10.0"
+  "version": "0.10.1"
 }
