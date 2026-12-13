@@ -612,10 +612,6 @@ class ReturnLimit(unittest.TestCase):
         self.assertEqual(
             RC.ReturnLimitCalculator.from_dict(json.loads(json.dumps(calc.as_dict()))), calc)
 
-
-class FakeError(Exception):
-    pass
-
     def test_quick_down_after_a_sudden_drop_in_supply(self):
         slow, quick = RC.ReturnLimitCalculator(), RC.ReturnLimitCalculator()
         for calc in slow, quick:
@@ -636,7 +632,76 @@ class FakeError(Exception):
         calm.changed_at = now - 1200
         self.assertIsNone(calm.next_limit(now, 43, 25, 35, 46, quick=True))
 
-    def history(self, days, cooling, energy=5000.0, volume=300.0, per_day=40.0):
+    def test_quick_down_never_raises_again_while_fast_supply_is_still_cold(self):
+        calc = RC.ReturnLimitCalculator()
+        now = follow(calc, 0, 4, limit=46.0, source_inlet_temperature=70.0,
+                     cvv_return_temperature=46.0, source_return_temperature=47.4)
+        # Sudden drop to 59 C: quick_down steps down, while slow supply lags behind.
+        now = follow(calc, now, 0.7, limit=46.0, source_inlet_temperature=59.0,
+                     cvv_return_temperature=46.0, source_return_temperature=47.4)
+        # After quick_down reached 37 C and an hour passed, slow ideal is still > 39 C,
+        # while fast_ideal is ~35 C (no longer 3 K below 37, so quick_down stops).
+        # The slow filter must NOT raise the limit back up while fast_ideal is cold.
+        now = follow(calc, now, 1.0, limit=37.0, source_inlet_temperature=59.0,
+                     cvv_return_temperature=38.0, source_return_temperature=39.4)
+        calc.changed_at = now - 7200
+        self.assertGreater(calc.ideal(23, 35, 46), 39.0)
+        self.assertIsNone(calc.next_limit(now, 37, 23, 35, 46, quick=True))
+        # supply_fast survives storage.
+        restored = RC.ReturnLimitCalculator.from_dict(json.loads(json.dumps(calc.as_dict())))
+        self.assertAlmostEqual(restored.supply_fast, calc.supply_fast)
+
+    def test_meter_correction_does_not_wind_up_at_ceiling_or_floor(self):
+        # At ceiling (46 C) with high cooling: positive correction must not wind up.
+        high_calc = RC.ReturnLimitCalculator()
+        energy, volume, now = 1000.0, 100.0, 0.0
+        for _ in range(48):
+            for _ in range(120):
+                now += 30
+                high_calc.observe(
+                    now,
+                    unit(source_inlet_temperature=72.0, cvv_return_temperature=46.0,
+                         source_return_temperature=47.4),
+                    46.0, 23.0, 35.0, 46.0,
+                )
+            energy += 5
+            volume += 5 / 28 / RC.WATER_KWH_PER_M3_K  # 28 K > 23 K
+            high_calc.add_meter(now, 2030, energy, volume)
+        self.assertEqual(high_calc.correction, 0.0)
+        # A prior negative correction is allowed to unwind back to 0, but not above 0.
+        high_calc.correction = -0.5
+        for _ in range(20):
+            for _ in range(120):
+                now += 30
+                high_calc.observe(
+                    now,
+                    unit(source_inlet_temperature=72.0, cvv_return_temperature=46.0,
+                         source_return_temperature=47.4),
+                    46.0, 23.0, 35.0, 46.0,
+                )
+            energy += 5
+            volume += 5 / 28 / RC.WATER_KWH_PER_M3_K
+            high_calc.add_meter(now, 2030, energy, volume)
+        self.assertEqual(high_calc.correction, 0.0)
+
+        # At floor (35 C) with low cooling: negative correction must not wind up.
+        low_calc = RC.ReturnLimitCalculator()
+        energy, volume, now = 1000.0, 100.0, 0.0
+        for _ in range(48):
+            for _ in range(120):
+                now += 30
+                low_calc.observe(
+                    now,
+                    unit(source_inlet_temperature=56.0, cvv_return_temperature=35.0,
+                         source_return_temperature=36.4),
+                    35.0, 23.0, 35.0, 46.0,
+                )
+            energy += 5
+            volume += 5 / 19 / RC.WATER_KWH_PER_M3_K  # 19 K < 23 K
+            low_calc.add_meter(now, 2030, energy, volume)
+        self.assertEqual(low_calc.correction, 0.0)
+
+    def history(self, days, cooling, energy=12000.0, volume=600.0, per_day=40.0):
         """Daily readings up to `energy`/`volume`, oldest first."""
         rows = []
         for day in range(days, 0, -1):
@@ -648,7 +713,7 @@ class FakeError(Exception):
     def test_old_meter_readings_give_the_yearly_averages(self):
         calc = RC.ReturnLimitCalculator()
         self.assertFalse(calc.seed(1e9, 2030, 0, self.history(100, 22)))  # no live reading yet
-        calc.add_meter(1e9, 2030, 5000.0, 300.0)
+        calc.add_meter(1e9, 2030, 12000.0, 600.0)
         rows = self.history(200, 22)
         rows[50][1] = 3.0  # one reading that cannot be right
         self.assertTrue(calc.seed(1e9, 2030, 1e9 - 90 * 86400, rows))
@@ -659,23 +724,27 @@ class FakeError(Exception):
         self.assertEqual(RC.ReturnLimitCalculator.from_dict(calc.as_dict()).long, calc.long)
         # Readings in another unit, or from another meter, are not used.
         other = RC.ReturnLimitCalculator()
-        other.add_meter(1e9, 2030, 5000.0, 300.0)
+        other.add_meter(1e9, 2030, 12000.0, 600.0)
         self.assertFalse(other.seed(1e9, 2030, 0, [[row[0], row[1] / 1000, row[2]] for row in rows]))
         self.assertFalse(other.seed(1e9, 2030, 0, [[row[0], row[1] * 1000, row[2]] for row in rows]))
         self.assertIsNone(other.long_cooling())
 
     def test_catches_up_only_when_the_year_is_behind_and_known(self):
         calc = RC.ReturnLimitCalculator()
-        calc.add_meter(1e9, 2030, 5000.0, 300.0)
+        calc.add_meter(1e9, 2030, 12000.0, 600.0)
         calc.seed(1e9, 2030, 0, self.history(200, 22))
         self.assertEqual(calc.catch_up(25, 2), 2.0)      # 3.5 missing, at most 2
         self.assertEqual(calc.catch_up(22.5, 5), 1.0)
         self.assertEqual(calc.catch_up(20, 2), 0.0)      # ahead: never loosens
         self.assertEqual(calc.catch_up(0, 2), 0.0)       # switched off
         short = RC.ReturnLimitCalculator()
-        short.add_meter(1e9, 2030, 5000.0, 300.0)
+        short.add_meter(1e9, 2030, 12000.0, 600.0)
         short.seed(1e9, 2030, 0, self.history(60, 22))
         self.assertEqual(short.catch_up(25, 2), 0.0)     # too little history
+
+
+class FakeError(Exception):
+    pass
 
 
 def load_managers():
@@ -886,6 +955,42 @@ class ReturnLimitManager(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.manager.status, self.manager.learner.best), ('manual', None))
         self.assertEqual(self.writes, [])
 
+    async def test_failsafe_status_when_owned_register_missing_and_offline_notifies(self):
+        notified = []
+        self.manager.async_add_listener(lambda: notified.append(self.coordinator.last_update_success))
+        await self.manager.async_set_enabled(True)
+        await self.run_hours(0.6, return_limiter_max_temperature=None)
+        self.assertEqual(self.manager.status, 'failsafe')
+        notified.clear()
+        self.coordinator.last_update_success = False
+        await self.manager.async_evaluate()
+        self.assertEqual(notified, [False])
+
+    async def test_manual_gain_change_keeps_past_results_for_reference(self):
+        self.data['return_limiter_max_gain'] = -2.0
+        learner_mgr = MANAGERS['WavinCalefaBrakeLearningManager'](
+            None, SimpleNamespace(entry_id='x', options={}), self.coordinator, self.manager)
+        learner_mgr.learner.results = [{'at': self.now, 'verdict': 'measured', 'strength': 2.0}]
+        await learner_mgr.async_set_enabled(True)
+        self.data['return_limiter_max_gain'] = -3.0
+        for _ in range(3):
+            self.now += 30
+            await learner_mgr.async_evaluate()
+        self.assertEqual((learner_mgr.status, learner_mgr.learner.best), ('manual', None))
+        self.assertEqual(len(learner_mgr.learner.results), 1)
+
+    async def test_max_and_min_status_reflect_unclamped_limit(self):
+        await self.manager.async_set('limit_max', 43)
+        await self.manager.async_set_enabled(True)
+        # supply 70, min_cooling 25, offset 1.4 -> raw_ideal 43.6 (>= 43 + 0.5)
+        await self.run_hours(5, cvv_return_temperature=43.0, source_return_temperature=44.4)
+        self.assertEqual(self.manager.status, 'max')
+        self.assertAlmostEqual(self.manager.attributes(False)['unclamped_limit'], 43.6, places=1)
+        # Drop supply so raw_ideal is 43.0 (fits right on the ceiling, not blocked by it)
+        await self.run_hours(6, source_inlet_temperature=69.4, cvv_return_temperature=43.0,
+                             source_return_temperature=44.4)
+        self.assertEqual(self.manager.status, 'steady')
+
 
 class BrakeLearning(unittest.TestCase):
     """A house whose return swings with the strength; the best one is 1.0."""
@@ -983,6 +1088,59 @@ class BrakeLearning(unittest.TestCase):
         again = BL.BrakeLearner.from_dict(json.loads(json.dumps(learner.as_dict())))
         self.assertEqual(again.as_dict(), learner.as_dict())
         self.assertIsNone(BL.BrakeLearner.from_dict({'best': 'x'}).best)
+
+    def test_swing_ignores_idle_return_and_meter_joins_late(self):
+        learner = BL.BrakeLearner()
+        learner.start(2.0)
+        now = 0.0
+        # 24h of big swings far below the limit (brake never active), meter absent at start.
+        for minute in range(24 * 60):
+            now = minute * 60
+            meter = [now, 1000.0 + minute * 0.1, 100.0 + minute * 0.1 / 27.0 / RC.WATER_KWH_PER_M3_K] if minute >= 30 else None
+            wave = 4.0 * math.sin(2 * math.pi * now / 1800)
+            learner.observe(now, unit(cvv_return_temperature=32.0 + wave,
+                                      source_inlet_temperature=70.0,
+                                      source_return_temperature=50.0,  # deliberately off
+                                      outdoor_temperature=2.0), 45.0, meter, True)
+        # Next 24h near the limit with tiny swing (0.3 K), meter continues.
+        for minute in range(24 * 60, 48 * 60):
+            now = minute * 60
+            meter = [now, 1000.0 + minute * 0.1, 100.0 + minute * 0.1 / 27.0 / RC.WATER_KWH_PER_M3_K]
+            wave = 0.3 * math.sin(2 * math.pi * now / 1800)
+            learner.observe(now, unit(cvv_return_temperature=45.0 + wave,
+                                      source_inlet_temperature=70.0,
+                                      source_return_temperature=50.0,
+                                      outdoor_temperature=2.0), 45.0, meter, True)
+        summary = learner._summary(0.75)
+        self.assertLess(summary['swing'], 0.8)  # 4 K off-brake noise did not pollute swing
+        self.assertAlmostEqual(summary['cooling'], 27.0, places=0)  # late meter was used
+
+    def test_done_phase_stays_empty_and_wakes_up_after_three_weeks(self):
+        learner = BL.BrakeLearner()
+        learner.start(2.0)
+        learner.done_at = 1000.0
+        learner.observe(2000.0, unit(cvv_return_temperature=40.0), 40.0, None, True)
+        learner.observe(2060.0, unit(cvv_return_temperature=40.0), 40.0, None, True)
+        self.assertEqual(learner.period, {})
+        learner.decide(1000.0 + BL.LOOK_AGAIN_AFTER + 10, BL.LearningSettings())
+        self.assertIsNone(learner.done_at)
+        self.assertEqual(learner.phase, 'baseline')
+        # Progress never goes negative on small clock step backwards.
+        learner.period = {'start': 5000.0, 'heat': 0.0}
+        self.assertEqual(learner.progress(4900.0, BL.LearningSettings()), 0.0)
+
+    def test_legacy_period_without_swing_time_survives_upgrade(self):
+        learner = BL.BrakeLearner()
+        learner.start(2.0)
+        learner.period = {
+            'start': 0.0, 'heat': 36000.0, 'swing': 36000.0, 'over': 0.0, 'held': 10000.0,
+            'outdoor': 72000.0, 'outdoor_time': 36000.0, 'limit': 1620000.0,
+            'cooling': 900000.0, 'cooling_time': 36000.0,
+        }
+        learner.observe(36060.0, unit(cvv_return_temperature=45.0), 45.0, None, True)
+        learner.observe(36120.0, unit(cvv_return_temperature=45.0), 45.0, None, True)
+        self.assertIn('swing_time', learner.period)
+        self.assertAlmostEqual(learner._summary(0.75)['swing'], 1.0, places=1)
 
 
 if __name__ == '__main__':

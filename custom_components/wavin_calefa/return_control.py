@@ -113,6 +113,7 @@ class ReturnLimitCalculator:
             "supply": self.supply,
             "supply_time": self.supply_time,
             "supply_at": self.supply_at,
+            "supply_fast": self.supply_fast,
             "offset": self.offset,
             "correction": self.correction,
             "changed_at": self.changed_at,
@@ -134,6 +135,7 @@ class ReturnLimitCalculator:
             result.supply = supply
             result.supply_at = supply_at
             result.supply_time = _number(saved.get("supply_time"), 0, 1e12) or 0.0
+            result.supply_fast = _number(saved.get("supply_fast"), *SUPPLY_RANGE)
         offset = _number(saved.get("offset"), *OFFSET_RANGE)
         if offset is not None:
             result.offset = offset
@@ -297,7 +299,13 @@ class ReturnLimitCalculator:
         return math.floor(missing * 2 + 0.5) / 2
 
     def observe(
-        self, now: float, data: dict[str, Any], limit: float, target: float
+        self,
+        now: float,
+        data: dict[str, Any],
+        limit: float,
+        target: float,
+        low: float | None = None,
+        high: float | None = None,
     ) -> None:
         """Take in one reading of the unit."""
         elapsed = 0.0 if self.last_at is None else now - self.last_at
@@ -359,13 +367,16 @@ class ReturnLimitCalculator:
                 -CORRECTION_MAX_RATE,
                 CORRECTION_MAX_RATE,
             )
-            # Only loosen beyond the formula while the limiter holds heat back.
-            # Winding up when nothing depends on it would have to be undone.
+            # Only loosen beyond the formula while the limiter holds heat back,
+            # and never wind up against the user's limit ceiling or floor.
             if rate < 0 or self.correction < 0 or self.braking(now):
+                updated = self.correction + rate * elapsed / 3600
+                if rate > 0 and high is not None and limit >= high:
+                    updated = min(updated, max(0.0, self.correction))
+                elif rate < 0 and low is not None and limit <= low:
+                    updated = max(updated, min(0.0, self.correction))
                 self.correction = _clamp(
-                    self.correction + rate * elapsed / 3600,
-                    -self.max_correction,
-                    self.max_correction,
+                    updated, -self.max_correction, self.max_correction
                 )
 
     def held_back_share(self) -> float | None:
@@ -389,12 +400,23 @@ class ReturnLimitCalculator:
         """Return whether the limiter recently held heat back."""
         return self.braking_at is not None and now - self.braking_at <= BRAKING_MEMORY
 
-    def ideal(self, target: float, low: float, high: float) -> float | None:
-        """Return the limit that gives the wanted cooling right now."""
+    def raw_ideal(self, target: float) -> float | None:
+        """Return the unclamped limit that gives the wanted cooling right now."""
         if self.supply is None:
             return None
+        return self.supply - target - self.offset + self.correction
+
+    def ideal(self, target: float, low: float, high: float) -> float | None:
+        """Return the limit that gives the wanted cooling right now."""
+        raw = self.raw_ideal(target)
+        return None if raw is None else _clamp(raw, low, high)
+
+    def fast_ideal(self, target: float, low: float, high: float) -> float | None:
+        """Return the clamped limit based on the fast supply filter."""
+        if self.supply_fast is None:
+            return None
         return _clamp(
-            self.supply - target - self.offset + self.correction, low, high
+            self.supply_fast - target - self.offset + self.correction, low, high
         )
 
     def next_limit(
@@ -411,7 +433,9 @@ class ReturnLimitCalculator:
 
         At most `step` degrees at a time, whole degrees, quicker down than up, and up only when the
         limiter actually holds heat back. With `quick`, a limit that is far
-        too high after a sudden drop in the supply is lowered without waiting.
+        too high after a sudden drop in the supply is lowered without waiting,
+        and the slow filter never raises the limit above what the fast filter
+        allows.
         """
         ideal = self.ideal(target, low, high)
         if ideal is None or not self.ready(now):
@@ -420,16 +444,14 @@ class ReturnLimitCalculator:
         since = math.inf if self.changed_at is None else now - self.changed_at
         if since < 0:
             since = math.inf
-        if quick and self.supply_fast is not None and since >= QUICK_INTERVAL:
-            fast = _clamp(
-                self.supply_fast - target - self.offset + self.correction, low, high
-            )
-            if fast <= limit - QUICK_GAP:
-                return max(low, limit - QUICK_STEP)
+        fast = self.fast_ideal(target, low, high) if quick else None
+        if fast is not None and since >= QUICK_INTERVAL and fast <= limit - QUICK_GAP:
+            return max(low, limit - QUICK_STEP)
         if ideal <= limit - STEP and since >= lower_interval:
             return max(low, limit - min(step, math.floor(limit - ideal)))
-        if ideal >= limit + STEP and since >= raise_interval and self.braking(now):
-            return min(high, limit + min(step, math.floor(ideal - limit)))
+        raise_target = ideal if fast is None else min(ideal, fast)
+        if raise_target >= limit + STEP and since >= raise_interval and self.braking(now):
+            return min(high, limit + min(step, math.floor(raise_target - limit)))
         return None
 
 

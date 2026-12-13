@@ -2,6 +2,39 @@
 
 All notable changes to Wavin Calefa are documented in this file.
 
+## [0.10.2] - 2026-12-13
+
+### Changed
+
+- Brake learning now measures return-temperature swing with a 45-minute
+  average and only while the return limiter is actively braking (or within an
+  hour after), resetting the baseline when returning from an idle spell so
+  normal warm-up ramps and off-brake room changes do not drown out brake
+  oscillation.
+- Manual changes to the return gain still stop and reset brake learning, but
+  now keep the log of earlier measurements for reference.
+- Automatic return limit status now exposes `unclamped_limit` and only reports
+  at highest/lowest limit when the unclamped calculation is actually beyond
+  that bound.
+
+### Fixed
+
+- Stopped meter correction from winding up while the return limit is pinned at
+  the user's ceiling or floor, preventing an artificial offset when the
+  district heating supply later changes.
+- Prevented the slow supply filter from raising the return limit back up right
+  after *Quick down* lowered it during a sudden supply drop, and persisted the
+  fast supply filter across restarts.
+- Marked automatic return limit and brake learning sensors unavailable when
+  Modbus communication fails, and enter failsafe status after 30 minutes even
+  when the owned register itself is unreadable.
+- Picked up meter readings that arrive after a brake-learning period starts,
+  stopped accumulating an unused period during the three-week done phase, and
+  clamped progress to non-negative values.
+- Locked and saved background meter-history seeding properly.
+- Restored three return-limit regression tests that had been indented under a
+  helper exception class and added regression tests for all fixes above.
+
 ## [0.10.1] - 2026-12-12
 
 ### Fixed

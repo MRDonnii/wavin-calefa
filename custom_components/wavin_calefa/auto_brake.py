@@ -132,8 +132,11 @@ class WavinCalefaBrakeLearningManager(OwnedRegisterManager):
         self.learner.start(abs(value))
 
     def _changed_by_hand(self) -> None:
-        # The user wants something else; do not go back to the old result.
+        # The user wants something else; do not go back to the old result,
+        # but keep the log of earlier measurements for reference.
+        results = list(self.learner.results)
         self.learner.reset()
+        self.learner.results = results
 
     def _learning_settings(self) -> LearningSettings:
         return LearningSettings(**self.settings, target_cooling=self._auto_return.target)

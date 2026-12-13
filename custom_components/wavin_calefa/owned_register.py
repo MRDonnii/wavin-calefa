@@ -289,15 +289,16 @@ class OwnedRegisterManager:
     async def async_evaluate(self) -> None:
         """Take in the newest readings and adjust the value if needed."""
         async with self._lock:
-            if self._stopped or not self.coordinator.last_update_success:
+            if self._stopped:
                 return
-            before = (self.enabled, self.status)
-            await self._async_evaluate_locked(time.time())
-            if (
-                before != (self.enabled, self.status)
-                or time.time() - self._saved_at > SAVE_INTERVAL
-            ):
-                await self._async_save()
+            if self.coordinator.last_update_success:
+                before = (self.enabled, self.status)
+                await self._async_evaluate_locked(time.time())
+                if (
+                    before != (self.enabled, self.status)
+                    or time.time() - self._saved_at > SAVE_INTERVAL
+                ):
+                    await self._async_save()
         self._notify()
 
     async def _async_evaluate_locked(self, now: float) -> None:
@@ -329,10 +330,11 @@ class OwnedRegisterManager:
         if not valid:
             if self._invalid_since is None:
                 self._invalid_since = now
-            elif now - self._invalid_since >= FAILSAFE_AFTER and value is not None:
+            elif now - self._invalid_since >= FAILSAFE_AFTER:
                 self.status = "failsafe"
                 if (
-                    self._original is not None
+                    value is not None
+                    and self._original is not None
                     and abs(value - self._original) >= 0.05
                     and now >= self._retry_at
                     and await self._async_try_write(now, self._original, "failsafe")

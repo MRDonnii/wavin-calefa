@@ -27,7 +27,9 @@ from typing import Any
 from .return_control import MAX_SAMPLE_GAP, RETURN_RANGE, WATER_KWH_PER_M3_K, _number, is_heating
 
 DAY = 24 * 3600
-AVERAGE_TAU = 90 * 60
+AVERAGE_TAU = 45 * 60
+BRAKE_ACTIVE_MARGIN = 1.0
+BRAKE_ACTIVE_MEMORY = 60 * 60
 SETTLE_TIME = 6 * 3600
 MIN_HEATING_SHARE = 1 / 3
 GIVE_UP_FACTOR = 5
@@ -81,11 +83,12 @@ class BrakeLearner:
     last_at: float | None = None
     heating: bool = False
     limit_moved_at: float | None = None
+    active_at: float | None = None
 
     # -- persistence ------------------------------------------------------
     _SAVED = (
         "best", "candidate", "baseline", "rejected", "direction", "period",
-        "done_at", "not_needed", "results", "settle_until", "hours",
+        "done_at", "not_needed", "results", "settle_until", "hours", "active_at",
     )
 
     def as_dict(self) -> dict[str, Any]:
@@ -167,10 +170,13 @@ class BrakeLearner:
         if not self.period or self.phase == "done":
             return None
         need = settings.days * DAY
-        return 100 * min(
-            1.0,
-            (now - self.period["start"]) / need,
-            self.period["heat"] / (need * MIN_HEATING_SHARE),
+        return 100 * max(
+            0.0,
+            min(
+                1.0,
+                (now - self.period["start"]) / need,
+                self.period["heat"] / (need * MIN_HEATING_SHARE),
+            ),
         )
 
     def observe(
@@ -192,6 +198,15 @@ class BrakeLearner:
         if gap or self.average is None:
             self.average = radiator
             return
+        was_active = (
+            self.active_at is not None
+            and 0 <= now - self.active_at <= BRAKE_ACTIVE_MEMORY
+        )
+        if radiator >= limit - BRAKE_ACTIVE_MARGIN:
+            self.active_at = now
+            if not was_active:
+                # Reaching the limit after an idle spell is warm-up, not oscillation.
+                self.average = radiator
         self.average += (radiator - self.average) * (1 - math.exp(-elapsed / AVERAGE_TAU))
         squared = (radiator - self.average) ** 2 * elapsed
 
@@ -202,17 +217,19 @@ class BrakeLearner:
         self.hours[-1][1] += elapsed
         self.hours[-1][2] += squared
 
-        if not learning or now < self.settle_until:
+        if not learning or self.done_at is not None or now < self.settle_until:
             return
         if not self.period:
             self.period = {
-                "start": now, "heat": 0.0, "swing": 0.0, "over": 0.0, "held": 0.0,
+                "start": now, "heat": 0.0, "swing": 0.0, "swing_time": 0.0,
+                "over": 0.0, "held": 0.0,
                 "outdoor": 0.0, "outdoor_time": 0.0, "limit": 0.0,
                 "cooling": 0.0, "cooling_time": 0.0,
             }
-            if meter is not None:
-                self.period.update(energy=meter[1], volume=meter[2])
         period = self.period
+        if "swing_time" not in period:
+            # Keep an already running period from an earlier version consistent.
+            period["swing_time"] = period["heat"]
         if (
             period["heat"] > 3600
             and abs(limit - period["limit"] / period["heat"]) > PERIOD_LIMIT_SPREAD
@@ -223,7 +240,9 @@ class BrakeLearner:
             self._restart_period()
             return
         period["heat"] += elapsed
-        period["swing"] += squared
+        if self.active_at is not None and 0 <= now - self.active_at <= BRAKE_ACTIVE_MEMORY:
+            period["swing"] += squared
+            period["swing_time"] += elapsed
         period["over"] += max(0.0, radiator - limit) * elapsed
         period["held"] += elapsed if radiator >= limit else 0.0
         period["limit"] += limit * elapsed
@@ -239,11 +258,15 @@ class BrakeLearner:
             period["cooling"] += (supply - back) * elapsed
             period["cooling_time"] += elapsed
         if meter is not None:
+            if "energy" not in period:
+                period.update(energy=meter[1], volume=meter[2])
             period.update(energy_now=meter[1], volume_now=meter[2])
 
     def _summary(self, weight: float) -> dict[str, Any]:
         period, heat = self.period, self.period["heat"]
-        swing, over = math.sqrt(period["swing"] / heat), period["over"] / heat
+        swing_time = period.get("swing_time", heat)
+        swing = math.sqrt(period["swing"] / swing_time) if swing_time > 0 else 0.0
+        over = period["over"] / heat
         cooling = None
         energy = period.get("energy_now", 0) - period.get("energy", 0)
         volume = period.get("volume_now", 0) - period.get("volume", 0)
@@ -266,13 +289,15 @@ class BrakeLearner:
     # -- deciding ---------------------------------------------------------
     def decide(self, now: float, settings: LearningSettings) -> None:
         """Move on when a period is complete. Changes `wanted`."""
-        if self.best is None or not self.period:
+        if self.best is None:
             return
         if self.done_at is not None:
             if now - self.done_at >= LOOK_AGAIN_AFTER:
                 self.done_at = None
                 self.rejected = []
                 self._restart_period()
+            return
+        if not self.period:
             return
         weight = PRIORITIES.get(settings.priority, PRIORITIES["balanced"])
         need, elapsed = settings.days * DAY, now - self.period["start"]

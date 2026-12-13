@@ -480,6 +480,11 @@ class WavinCalefaHoldingBackSensor(BinarySensorEntity):
         )
 
     @property
+    def available(self) -> bool:
+        """Follow the unit's connection state."""
+        return self._auto_return.coordinator.last_update_success
+
+    @property
     def is_on(self) -> bool:
         """Return true while the radiator return is at or above the limit."""
         return self._auto_return.calculator.holding

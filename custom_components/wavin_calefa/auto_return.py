@@ -23,7 +23,7 @@ from .const import (
     REGISTER_RETURN_LIMIT,
 )
 from .owned_register import OwnedRegisterManager
-from .return_control import LONG_WINDOW, ReturnLimitCalculator, is_heating
+from .return_control import LONG_WINDOW, QUICK_GAP, ReturnLimitCalculator, is_heating
 
 LOGGER = logging.getLogger(__name__)
 
@@ -198,12 +198,14 @@ class WavinCalefaAutoReturnManager(OwnedRegisterManager):
         """Return the numbers behind the decision."""
         calc = self.calculator
         year, long = calc.year_cooling(), calc.long_cooling()
+        raw = calc.raw_ideal(self.target)
         return {
             "description": self.status_description(danish),
             **self.settings,
             "own_limit": self.own_value,
             "current_limit": self.current,
             "calculated_limit": self.ideal_limit,
+            "unclamped_limit": None if raw is None else round(raw, 1),
             "limiter_holds_heat_back": calc.braking(time.time()),
             "district_heating_supply": None if calc.supply is None else round(calc.supply, 1),
             "return_offset": round(calc.offset, 1),
@@ -243,7 +245,7 @@ class WavinCalefaAutoReturnManager(OwnedRegisterManager):
                 self._seed_at = now
                 self.hass.async_create_task(self._async_seed(now))
         if valid:
-            self.calculator.observe(now, data, self.current, self.target)
+            self.calculator.observe(now, data, self.current, self.target, *self.limits)
         if not self.enabled:
             # Correct only for a limit this feature is responsible for.
             self.calculator.correction = 0.0
@@ -285,12 +287,18 @@ class WavinCalefaAutoReturnManager(OwnedRegisterManager):
 
         energy, volume = column(energy_id), column(volume_id)
         local = dt_util.now()
-        self._seeded = self.calculator.seed(
-            now,
-            local.year,
-            dt_util.start_of_local_day(local.replace(month=1, day=1)).timestamp(),
-            [[at, energy[at], volume[at]] for at in sorted(energy) if at in volume],
-        ) or self._seeded
+        async with self._lock:
+            if self._stopped:
+                return
+            seeded = self.calculator.seed(
+                now,
+                local.year,
+                dt_util.start_of_local_day(local.replace(month=1, day=1)).timestamp(),
+                [[at, energy[at], volume[at]] for at in sorted(energy) if at in volume],
+            )
+            self._seeded = seeded or self._seeded
+            if seeded:
+                await self._async_save()
         self._notify()
 
     async def _async_decide(self, now: float, data: dict[str, Any], value: float) -> None:
@@ -314,13 +322,25 @@ class WavinCalefaAutoReturnManager(OwnedRegisterManager):
                 calc.changed_at = previous
                 return
             value = target
-        if ideal >= value + 1 and calc.braking(now):
+        raw_ideal = calc.raw_ideal(self.target)
+        fast = (
+            calc.fast_ideal(self.target, low, high)
+            if self.settings["quick_down"] == "on"
+            else None
+        )
+        raise_target = ideal if fast is None else min(ideal, fast)
+        if raise_target >= value + 1 and calc.braking(now):
             self.status = "raising"
-        elif ideal <= value - 1:
+        elif ideal <= value - 1 or (fast is not None and fast <= value - QUICK_GAP):
             self.status = "lowering"
-        elif value >= high and calc.braking(now):
+        elif (
+            value >= high
+            and raw_ideal is not None
+            and raw_ideal >= high + 0.5
+            and calc.braking(now)
+        ):
             self.status = "max"
-        elif value <= low and calc.braking(now):
+        elif value <= low and raw_ideal is not None and raw_ideal <= low - 0.5:
             self.status = "min"
         else:
             self.status = "steady"

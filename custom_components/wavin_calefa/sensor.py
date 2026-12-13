@@ -1240,6 +1240,11 @@ class WavinCalefaAutoReturnSensor(SensorEntity):
             self._auto_return.async_add_listener(self.async_write_ha_state)
         )
 
+    @property
+    def available(self) -> bool:
+        """Follow the unit's connection state."""
+        return self._auto_return.coordinator.last_update_success
+
 
 class WavinCalefaAutoReturnStatusSensor(WavinCalefaAutoReturnSensor):
     """What the automatic return limit is doing, and why."""
