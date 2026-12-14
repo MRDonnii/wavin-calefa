@@ -8,7 +8,7 @@
           "name": "Navn",
           "host": "IP-adresse",
           "language": "Sensor sprog",
-          "port": "Port",
+          "port": "Port (0 = automatisk)",
           "unit_id": "Modbus unit ID",
           "scan_interval": "Opdateringsinterval"
         }

@@ -198,7 +198,7 @@ Copy `custom_components/wavin_calefa` to the `custom_components` directory in yo
 | Name | Name shown in Home Assistant | Wavin Calefa |
 | Host | Local address of the Calefa/Sentio unit | Required |
 | Language | Auto, Danish, or English | Auto |
-| Port | `0` scans supported Modbus TCP ports automatically | 0 |
+| Port | `0` scans known Modbus TCP ports and falls back to `10000-19999` automatically | 0 |
 | Unit ID | Modbus unit identifier | 1 |
 | Scan interval | Seconds between updates | 30 |
 

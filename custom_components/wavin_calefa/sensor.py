@@ -154,6 +154,17 @@ SENSOR_NAMES_DA: dict[str, str] = {
 }
 
 
+def _format_software_version(data: dict[str, Any]) -> str | None:
+    """Combine major and minor firmware registers into a version string."""
+    major = data.get("software_version")
+    if major is None:
+        return None
+    minor = data.get("software_version_minor")
+    if minor is None:
+        return str(major)
+    return f"{major}.{minor}"
+
+
 def _selected_language(hass: HomeAssistant, entry: ConfigEntry) -> str:
     """Resolve language mode for this integration entry."""
     choice = entry.data.get(CONF_LANGUAGE, DEFAULT_LANGUAGE)
@@ -1063,11 +1074,14 @@ class WavinCalefaSensor(
             self._attr_name = SENSOR_NAMES_DA.get(description.key, description.name)
         else:
             self._attr_name = description.name
+        hw_version = coordinator.data.get("hardware_version")
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, entry.entry_id)},
             name=entry.title,
             manufacturer="Wavin",
             model=_device_model(coordinator),
+            sw_version=_format_software_version(coordinator.data),
+            hw_version=str(hw_version) if hw_version is not None else None,
         )
 
     async def async_added_to_hass(self) -> None:
@@ -1118,6 +1132,9 @@ class WavinCalefaSensor(
             if self._energy_kwh is None:
                 return None
             return round(self._energy_kwh, 3)
+
+        if self.entity_description.key == "software_version":
+            return _format_software_version(self.coordinator.data)
 
         value = self.coordinator.data.get(self.entity_description.source_key)
         if self.entity_description.enum_map is not None:

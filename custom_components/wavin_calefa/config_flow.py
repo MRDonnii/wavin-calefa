@@ -41,12 +41,17 @@ from .const import (
     LANGUAGE_LABELS,
     MIN_SCAN_INTERVAL,
     PORT_SCAN_CANDIDATES,
+    PORT_SCAN_RANGE_CONCURRENCY,
+    PORT_SCAN_RANGE_END,
+    PORT_SCAN_RANGE_MAX_SECONDS,
+    PORT_SCAN_RANGE_START,
+    PORT_SCAN_RANGE_TIMEOUT,
     PORT_SCAN_TIMEOUT,
 )
 from .modbus import (
-    WavinCalefaClient,
-    WavinCalefaConnectionError,
-    WavinCalefaModbusError,
+    candidate_ports,
+    find_modbus_port,
+    probe_modbus_port,
 )
 
 
@@ -199,36 +204,30 @@ def _auto_return_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
 
 def _candidate_ports(requested_port: int) -> tuple[int, ...]:
     """Return ordered candidate ports to probe."""
-    ports: list[int] = []
-    if requested_port:
-        ports.append(requested_port)
-    ports.extend(PORT_SCAN_CANDIDATES)
-    return tuple(dict.fromkeys(port for port in ports if 1 <= port <= 65535))
+    return candidate_ports(requested_port, PORT_SCAN_CANDIDATES)
 
 
 def _probe_port(host: str, port: int, unit_id: int) -> bool:
     """Return true if a port responds like a Modbus TCP endpoint."""
-    client = WavinCalefaClient(
-        host=host,
-        port=port,
-        unit_id=unit_id,
-        timeout=PORT_SCAN_TIMEOUT,
+    return (
+        probe_modbus_port(host, port, unit_id, timeout=PORT_SCAN_TIMEOUT) == "modbus"
     )
-    try:
-        client.read_register(10)
-    except WavinCalefaConnectionError:
-        return False
-    except WavinCalefaModbusError:
-        return True
-    return True
 
 
 def _find_port(host: str, requested_port: int, unit_id: int) -> int | None:
     """Find the first reachable Modbus TCP port."""
-    for port in _candidate_ports(requested_port):
-        if _probe_port(host, port, unit_id):
-            return port
-    return None
+    return find_modbus_port(
+        host,
+        requested_port,
+        unit_id,
+        candidates=PORT_SCAN_CANDIDATES,
+        probe_timeout=PORT_SCAN_TIMEOUT,
+        range_start=PORT_SCAN_RANGE_START,
+        range_end=PORT_SCAN_RANGE_END,
+        range_timeout=PORT_SCAN_RANGE_TIMEOUT,
+        range_concurrency=PORT_SCAN_RANGE_CONCURRENCY,
+        range_max_seconds=PORT_SCAN_RANGE_MAX_SECONDS,
+    )
 
 
 class WavinCalefaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -270,7 +269,7 @@ class WavinCalefaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="user",
-            data_schema=_schema(user_input, include_port=False),
+            data_schema=_schema(user_input, include_port=True),
             errors=errors,
         )
 

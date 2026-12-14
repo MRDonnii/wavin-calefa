@@ -1143,5 +1143,136 @@ class BrakeLearning(unittest.TestCase):
         self.assertAlmostEqual(learner._summary(0.75)['swing'], 1.0, places=1)
 
 
+class PortScannerAndFirmwareVersion(unittest.TestCase):
+    def setUp(self):
+        self.const = runpy.run_path(str(ROOT / 'const.py'))
+        self.modbus = runpy.run_path(str(ROOT / 'modbus.py'))
+        tree = ast.parse((ROOT / 'sensor.py').read_text())
+        tree.body = [
+            ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0),
+            *[
+                node for node in tree.body
+                if isinstance(node, ast.FunctionDef) and node.name == '_format_software_version'
+            ],
+        ]
+        env = {}
+        exec(compile(ast.fix_missing_locations(tree), 'sensor.py', 'exec'), env)
+        self.format_sw = env['_format_software_version']
+
+    def _start_mock_server(self, responder):
+        import socket
+        import threading
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(('127.0.0.1', 0))
+        srv.listen(5)
+        srv.settimeout(0.2)
+        stop = threading.Event()
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.settimeout(0.5)
+                    try:
+                        req = conn.recv(64)
+                    except OSError:
+                        req = b''
+                    reply = responder(req)
+                    if reply:
+                        try:
+                            conn.sendall(reply)
+                        except OSError:
+                            pass
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        return srv, srv.getsockname()[1], stop, thread
+
+    def test_known_calefa_ports_are_in_candidates(self):
+        candidates = self.const['PORT_SCAN_CANDIDATES']
+        for port in (10223, 10256, 11635, 11949, 502):
+            self.assertIn(port, candidates)
+
+    def test_fallback_range_scan_finds_unknown_modbus_port_and_skips_http(self):
+        import struct
+
+        def modbus_reply(req):
+            if len(req) < 12:
+                return b''
+            tid, proto, _, unit_id, fn = struct.unpack('>HHHBB', req[:8])
+            pdu = struct.pack('>BBH', fn, 2, 3)
+            return struct.pack('>HHHB', tid, proto, len(pdu) + 1, unit_id) + pdu
+
+        def http_reply(_req):
+            return b'HTTP/1.1 400 Bad Request\r\n\r\n'
+
+        modbus_srv, modbus_port, stop_m, thread_m = self._start_mock_server(modbus_reply)
+        http_srv, http_port, stop_h, thread_h = self._start_mock_server(http_reply)
+        try:
+            lo = min(modbus_port, http_port) - 5
+            hi = max(modbus_port, http_port) + 5
+            # Use a closed port on localhost as the only candidate so saw_refused=True.
+            closed_port = lo - 1 if lo > 1024 else hi + 1
+            found = self.modbus['find_modbus_port'](
+                '127.0.0.1',
+                0,
+                1,
+                candidates=(closed_port,),
+                probe_timeout=0.5,
+                range_start=lo,
+                range_end=hi,
+                range_timeout=0.2,
+                range_concurrency=16,
+                range_max_seconds=3.0,
+            )
+            self.assertEqual(found, modbus_port)
+        finally:
+            stop_m.set()
+            stop_h.set()
+            modbus_srv.close()
+            http_srv.close()
+            thread_m.join(timeout=1.0)
+            thread_h.join(timeout=1.0)
+
+    def test_range_scan_skipped_when_host_is_unreachable(self):
+        # Monkeypatch probe_modbus_port in module namespace to simulate timeouts.
+        orig_probe = self.modbus['probe_modbus_port']
+        called_ports = []
+
+        def fake_probe(host, port, unit_id, timeout=1.0):
+            called_ports.append(port)
+            return 'unreachable'
+
+        self.modbus['find_modbus_port'].__globals__['probe_modbus_port'] = fake_probe
+        try:
+            found = self.modbus['find_modbus_port'](
+                '192.0.2.1',
+                0,
+                1,
+                candidates=(10223, 11635),
+                range_start=10000,
+                range_end=10100,
+            )
+            self.assertIsNone(found)
+            self.assertEqual(called_ports, [10223, 11635])
+        finally:
+            self.modbus['find_modbus_port'].__globals__['probe_modbus_port'] = orig_probe
+
+    def test_format_software_version(self):
+        self.assertEqual(
+            self.format_sw({'software_version': 2, 'software_version_minor': 12}),
+            '2.12',
+        )
+        self.assertEqual(self.format_sw({'software_version': 2}), '2')
+        self.assertIsNone(self.format_sw({'software_version_minor': 12}))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -2,6 +2,21 @@
 
 All notable changes to Wavin Calefa are documented in this file.
 
+## [0.10.3] - 2026-12-14
+
+### Changed
+
+- Expanded automatic Modbus TCP port detection with more known Calefa ports
+  (`10256`, `11635`, `11949`) and added a fast LAN fallback scan across ports
+  `10000–19999` whenever the unit is reachable but uses a different unit-specific
+  port.
+- Exposed the optional port field (`0` = automatic) directly in the initial
+  setup dialog so non-standard ports outside `10000–19999` can also be entered
+  immediately.
+- Combined input registers `12` and `13` so the software version sensor and
+  Home Assistant device info report the full `major.minor` firmware version
+  (for example `2.12`) instead of only the major digit.
+
 ## [0.10.2] - 2026-12-13
 
 ### Changed

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Iterable
 from dataclasses import dataclass
 import socket
 import struct
+import time
 
 
 class WavinCalefaError(Exception):
@@ -104,3 +107,171 @@ class WavinCalefaClient:
 def signed16(value: int) -> int:
     """Convert unsigned 16-bit integer to signed integer."""
     return value - 65536 if value >= 32768 else value
+
+
+def candidate_ports(
+    requested_port: int, candidates: Iterable[int]
+) -> tuple[int, ...]:
+    """Return ordered, deduplicated Modbus TCP candidate ports to probe."""
+    ports: list[int] = []
+    if requested_port:
+        ports.append(requested_port)
+    ports.extend(candidates)
+    return tuple(dict.fromkeys(port for port in ports if 1 <= port <= 65535))
+
+
+def probe_modbus_port(
+    host: str, port: int, unit_id: int, timeout: float = 1.0
+) -> str:
+    """Probe a single TCP port and classify its response.
+
+    Returns:
+        "modbus": responded as a Modbus TCP slave (valid read or Modbus exception).
+        "refused": host actively refused the connection (TCP RST).
+        "other": port accepted TCP but did not speak valid Modbus TCP.
+        "unreachable": timed out or otherwise could not reach host.
+    """
+    client = WavinCalefaClient(
+        host=host,
+        port=port,
+        unit_id=unit_id,
+        timeout=timeout,
+    )
+    try:
+        client.read_register(10)
+    except WavinCalefaConnectionError as err:
+        if isinstance(err.__cause__, ConnectionRefusedError):
+            return "refused"
+        return "unreachable"
+    except WavinCalefaModbusError as err:
+        if str(err).startswith("Modbus exception "):
+            return "modbus"
+        return "other"
+    return "modbus"
+
+
+async def _scan_port_range_async(
+    host: str,
+    unit_id: int,
+    range_start: int,
+    range_end: int,
+    skip_ports: set[int],
+    *,
+    connect_timeout: float,
+    probe_timeout: float,
+    concurrency: int,
+    max_seconds: float,
+) -> int | None:
+    """Concurrently scan a port range for an open Modbus TCP endpoint."""
+    ports_iter = iter(
+        port for port in range(range_start, range_end + 1) if port not in skip_ports
+    )
+    deadline = time.monotonic() + max_seconds
+    found_port: int | None = None
+    consecutive_timeouts = 0
+    max_consecutive_timeouts = max(concurrency * 2, 32)
+
+    async def _worker() -> None:
+        nonlocal found_port, consecutive_timeouts
+        while found_port is None and time.monotonic() < deadline:
+            if consecutive_timeouts >= max_consecutive_timeouts:
+                return
+            try:
+                port = next(ports_iter)
+            except StopIteration:
+                return
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            timeout = min(connect_timeout, remaining)
+            try:
+                _, writer = await asyncio.wait_for(
+                    asyncio.open_connection(host, port),
+                    timeout=timeout,
+                )
+            except ConnectionRefusedError:
+                consecutive_timeouts = 0
+                continue
+            except (TimeoutError, OSError):
+                consecutive_timeouts += 1
+                continue
+
+            consecutive_timeouts = 0
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+
+            if found_port is not None:
+                return
+
+            result = await asyncio.to_thread(
+                probe_modbus_port,
+                host,
+                port,
+                unit_id,
+                probe_timeout,
+            )
+            if result == "modbus" and found_port is None:
+                found_port = port
+                return
+
+    worker_count = max(1, concurrency)
+    await asyncio.gather(*(_worker() for _ in range(worker_count)))
+    return found_port
+
+
+def find_modbus_port(
+    host: str,
+    requested_port: int,
+    unit_id: int,
+    *,
+    candidates: Iterable[int],
+    probe_timeout: float = 1.0,
+    range_start: int | None = None,
+    range_end: int | None = None,
+    range_timeout: float = 0.25,
+    range_concurrency: int = 64,
+    range_max_seconds: float = 8.0,
+) -> int | None:
+    """Find the first reachable Modbus TCP port on a host.
+
+    Tries the requested port and known candidate ports first. If none speak
+    Modbus TCP but the host actively refused connections (proving it is online
+    on the LAN with fast TCP RST), falls back to scanning the dynamic Calefa
+    port range.
+    """
+    tried: list[int] = []
+    saw_refused = False
+
+    for port in candidate_ports(requested_port, candidates):
+        tried.append(port)
+        result = probe_modbus_port(host, port, unit_id, timeout=probe_timeout)
+        if result == "modbus":
+            return port
+        if result == "refused":
+            saw_refused = True
+
+    if (
+        not saw_refused
+        or range_start is None
+        or range_end is None
+        or range_start > range_end
+    ):
+        return None
+
+    return asyncio.run(
+        _scan_port_range_async(
+            host,
+            unit_id,
+            max(1, range_start),
+            min(65535, range_end),
+            set(tried),
+            connect_timeout=range_timeout,
+            probe_timeout=probe_timeout,
+            concurrency=range_concurrency,
+            max_seconds=range_max_seconds,
+        )
+    )

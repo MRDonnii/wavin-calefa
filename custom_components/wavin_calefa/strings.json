@@ -8,7 +8,7 @@
           "name": "Name",
           "host": "IP address",
           "language": "Sensor language",
-          "port": "Port",
+          "port": "Port (0 = automatic)",
           "unit_id": "Modbus unit ID",
           "scan_interval": "Scan interval"
         }
